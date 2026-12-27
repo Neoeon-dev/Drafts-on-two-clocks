@@ -53,11 +53,20 @@ class FakeCausalLM:
         self.clock = clock
         self.ms_per_token = ms_per_token
 
-    def next_token(self, history: list[int]) -> int:
-        h = 1469598103
-        for t in history:
-            h = (h * 1099511 + t + 7) % 2**31
+    H0 = 1469598103
+
+    @staticmethod
+    def _hash_step(h: int, t: int) -> int:
+        return (h * 1099511 + t + 7) % 2**31
+
+    def _token_of(self, h: int) -> int:
         return 0 if h % 5 == 0 else h % self.vocab
+
+    def next_token(self, history: list[int]) -> int:
+        h = self.H0
+        for t in history:
+            h = self._hash_step(h, t)
+        return self._token_of(h)
 
     @staticmethod
     def _encode(tokens: torch.Tensor, layer: int, head: int, which: int) -> torch.Tensor:
@@ -82,20 +91,30 @@ class FakeCausalLM:
             enc = cache.layers[0].keys[b, 0, valid, 0]
             hist = [int(x) - 1 for x in enc.tolist()]
             assert all(t >= 0 for t in hist), "padding used as context"
+            hist_t = torch.tensor(hist)
             for layer in range(self.n_layers):
                 for which, store in ((0, cache.layers[layer].keys), (1, cache.layers[layer].values)):
-                    for h in range(self.heads):
-                        got = store[b, h, valid, 0]
-                        want = self._encode(torch.tensor(hist), layer, h, which)
-                        assert torch.equal(got, want), "cache layers/heads mixed up"
-            n_valid = len(hist)
-            expect_pos = torch.arange(n_valid - seq, n_valid)
-            if position_ids is not None:
-                assert torch.equal(position_ids[b].cpu(), expect_pos), (position_ids[b], expect_pos)
-            else:
-                assert n_valid == past + seq, "implicit positions need an unpadded cache"
+                    want = torch.stack([self._encode(hist_t, layer, h, which)
+                                        for h in range(self.heads)])
+                    assert torch.equal(store[b, :, valid, 0], want), "cache layers/heads mixed up"
+            # Per query: causal by cache column, restricted to unmasked columns
+            # (what HF builds from cache_position + a 2-D padding mask).
+            all_tokens = [int(x) - 1 for x in cache.layers[0].keys[b, 0, :, 0].tolist()]
+            valid_l = valid.tolist()
+            n_visible, h = 0, self.H0               # incremental hash of the visible history
+            for j in range(past):
+                if valid_l[j]:
+                    n_visible, h = n_visible + 1, self._hash_step(h, all_tokens[j])
+            pos_l = position_ids[b].tolist() if position_ids is not None else None
             for i in range(seq):
-                logits[b, i, self.next_token(hist[: n_valid - seq + i + 1])] = 1.0
+                col = past + i
+                if valid_l[col]:
+                    n_visible, h = n_visible + 1, self._hash_step(h, all_tokens[col])
+                assert n_visible, "fully masked query row (softmax over all -inf)"
+                if valid_l[col]:                     # real query: check its logical position
+                    pos = pos_l[i] if pos_l is not None else col
+                    assert pos == n_visible - 1, ("bad position id", b, i, pos, n_visible - 1)
+                logits[b, i, self._token_of(h)] = 1.0
             firsts.append(hist[0])
         self.calls.append((firsts[0] if bsz == 1 else tuple(firsts), seq))
         if self.clock is not None:

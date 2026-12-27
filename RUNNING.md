@@ -1,4 +1,4 @@
-# Running the engine (M0 baseline, M1 batched decode)
+# Running the engine (M0 baseline, M1 batched decode, M2 batched prefill)
 
 ## Layout
 
@@ -6,10 +6,10 @@
 | --- | --- |
 | `submission.py` | Judge adapter: `make_engine(context, variant)` (`optimized`, `ablation`, `baseline`). |
 | `two_clocks/request.py` | Per-request state; each request owns its KV cache. |
-| `two_clocks/runner.py` | One-request forward (`forward`), batched decode (`decode_batch` + `scatter`), exact greedy argmax. |
-| `two_clocks/scheduler.py` | Policy: FIFO admission (≤ 8 active), step plan = decodes in admission order, then one 128-token prefill chunk. |
-| `two_clocks/engine.py` | `Engine` (baseline: per-request decodes) and `BatchedDecodeEngine` (M1: one decode forward per step). |
-| `two_clocks/variants.py` | Variant registry: `baseline`, `batched_decode`; `optimized`/`ablation` still alias the baseline. |
+| `two_clocks/runner.py` | One-request forward (`forward`), batched decode (`decode_batch` + `scatter`), batched prefill (`prefill_batch` + `scatter_prefill`), exact greedy argmax. |
+| `two_clocks/scheduler.py` | `FifoChunkedScheduler` (reference: one 128-token prefill chunk per step) and `FifoBatchedPrefillScheduler` (M2: up to two). |
+| `two_clocks/engine.py` | `Engine` (baseline), `BatchedDecodeEngine` (M1: one decode forward per step), `BatchedPrefillEngine` (M2: plus batched prefill). |
+| `two_clocks/variants.py` | Variant registry: `baseline`, `batched_decode`, `batched_prefill`; `optimized`/`ablation` still alias the baseline. |
 | `practice/replay.py` | Timed replay of one trace (arrival release, pressure trigger, callback checks, 90 s deadline). |
 | `practice/metrics.py` | TTFT, inter-token latency, pressure worst gap, makespan, throughput, nearest-rank p95. |
 | `practice/reference.py` | Independent target-only reference (does not import the engine) + reusable on-disk store. |
@@ -113,3 +113,69 @@ reference.
   speculation or adaptive scheduling yet.
 - **The library API is evolving.** Transformers 5.27 warns that `past_key_values` is being renamed
   `cache`. The pinned 5.15.1 is expected to accept it, but this hasn't been run yet.
+
+## M2 · batched prefill
+
+One-trial comparison on both public workloads (Colab T4):
+
+```bash
+python -m practice.run_practice --trials 1 --variants baseline,batched_decode,batched_prefill --out results/m2-dev.json
+```
+
+Each step:
+
+1. **Decode.** All decoding requests run in one M1 batched forward (unchanged). A batch of one
+   uses the single-request path.
+2. **Prefill.** The scheduler takes up to **two** prefilling requests in admission order, each
+   with up to 128 prompt tokens, so at most 256 useful tokens. Chunk boundaries stay at multiples
+   of 128 from the start of each prompt, exactly as in the reference. One selected chunk uses the
+   reference single-request path. Two chunks share one forward:
+   - `input_ids [B, Tmax]`: each chunk is **right**-padded with token 0.
+   - Batch cache `[B, H, P, D]` per layer: each request's past is **left**-padded to
+     `P = max kv_b`. If every request is fresh (`P = 0`), no cache is passed and the model creates one.
+   - `attention_mask [B, P + Tmax]`, laid out as `[0]*(P-kv_b) + [1]*(kv_b+T_b) + [0]*(Tmax-T_b)`.
+   - `position_ids [B, Tmax]`, set to `kv_b + i` (logical positions; the padded tail gets harmless values).
+   - Logits `[B, Tmax, V]`. Row b's first-token logits are at `[b, T_b - 1]`, read with one gather,
+     one argmax and one sync.
+3. **Commit.** First tokens of prompts that completed are emitted immediately, in admission order.
+4. **Scatter.** Each continuing row gets its real columns `[P, P+T_b)` appended to its own cache.
+   A fresh request gets a new, compact cache, so nothing aliases the padded batch tensors.
+
+Why this layout: padding inside the past is masked out. Padding inside the new tokens comes after
+every real query, so the causal mask hides it. Every padded query still sees at least one real key
+in its row, so no softmax row is entirely `-inf`. That avoids NaN rows, which would otherwise leak
+into real rows through `0 × NaN` in `P @ V`.
+
+New counters, which M0 and M1 also report (as batch size 1 with no padding):
+
+| Counter | Meaning |
+| --- | --- |
+| `prefill_forwards` | Forwards that run any prefill. |
+| `prefill_chunks` | Chunks processed. |
+| `prefill_tokens` | Useful prompt tokens. |
+| `prefill_batch_size_avg`, `max_prefill_batch` | Chunks per prefill forward, average and largest. |
+| `prefill_pad_tokens` | Padded query slots. |
+| `prefill_padding_overhead` | `prefill_pad_tokens / (prefill_tokens + prefill_pad_tokens)`. |
+| `prefill_kv_pad_tokens` | Padded past-cache slots that attention reads. |
+| `prefill_pack_host_ms`, `prefill_unpack_host_ms`, `prefill_pack_gpu_ms`, `prefill_unpack_gpu_ms` | Pack/scatter overhead. |
+
+### M2 numerical risks
+
+- **Different kernels from the reference.** A two-row prefill is a `[2·Tmax, hidden]` GEMM with a
+  padded, masked attention. The reference runs a `[T, hidden]` GEMM with plain causal attention.
+  cuBLAS tiling and the SDPA backend (math or memory-efficient with an explicit mask, versus the
+  causal fast path) can differ, which changes FP16 rounding. This error lands in the KV cache, so
+  it persists for every later token of that request; a decode-only difference affects one step.
+  Watch `exact_fraction`, and debug from the first differing position.
+- **Wider shape variety than M1.** M1 already passed exactness on the T4 with masked decode, but
+  prefill adds ragged pasts next to fresh caches.
+- **Padded queries and positions.** The extra padded queries add compute (`prefill_pad_tokens`)
+  but no context. Their position IDs run past the request's real length. RoPE handles any position
+  within `max_position_embeddings` (768 + 128 is far below the limit).
+- **The token cap must stay at 256.** `max_prefill_tokens` below `2 × 128` would shrink chunks and
+  move chunk boundaries away from the reference's 128-token grid. That changes numerics, so the
+  variant keeps it at 256.
+- **Windows line endings break reference-cache reuse.** The reference cache hashes the bytes of
+  `practice/reference.py`. On Windows with `core.autocrlf=true`, the checked-out file has CRLF line
+  endings and a different hash, so the cache recomputes. Colab and Linux checkouts match the
+  committed file (`5073c123…`), so existing T4 `reference-cache.json` files are reused.
