@@ -3,5 +3,5 @@ __pycache__/
 public-inputs.json
 results/dev*.json
 results/m1-*.json
-results/reference-cache.json
+results/reference-cache*.json
 .venv/
