@@ -75,12 +75,15 @@ class TestTinyQwen(unittest.TestCase):
         ref = {r["request_id"]: reference_generate(self.model, r["prompt_ids"],
                                                    r["output_tokens"], "cpu") for r in reqs}
         schedule = {0: reqs[:3], 2: reqs[3:6], 5: reqs[6:9], 30: reqs[9:]}
-        for variant in ("baseline", "batched_decode"):
+        for variant in ("baseline", "batched_decode", "batched_prefill"):
             engine = make_engine(self.ctx, variant)
             self.assertEqual(run_engine(engine, schedule), ref, variant)
-        c = engine.final_counters()
-        self.assertGreater(c["max_decode_batch"], 1)
-        self.assertLess(c["decode_batches"], c["decoded_tokens"])
+            if variant != "baseline":
+                c = engine.final_counters()
+                self.assertGreater(c["max_decode_batch"], 1)
+                self.assertLess(c["decode_batches"], c["decoded_tokens"])
+        self.assertEqual(c["max_prefill_batch"], 2)
+        self.assertGreater(c["prefill_pad_tokens"], 0)
 
     def test_batched_logits_and_cache_match_single(self):
         for attn in ("sdpa", "eager"):
@@ -124,6 +127,82 @@ class TestTinyQwen(unittest.TestCase):
         pending = runner.decode_batch([c1, c2], [4, 5], [3, 50])
         runner.scatter(pending, [False, True])
         self.assertEqual((c1.get_seq_length(), c2.get_seq_length()), (3, 51))
+
+
+def prefix_cache(runner, tokens):
+    """Cache after chunked (128) single-request prefill of `tokens`; None if empty."""
+    cache = None
+    for start in range(0, len(tokens), 128):
+        _, cache = runner.forward(cache, tokens[start:start + 128])
+    return cache
+
+
+@unittest.skipIf(Qwen2ForCausalLM is None, "transformers not installed")
+class TestTinyQwenBatchedPrefill(unittest.TestCase):
+    # (already-prefilled prompt tokens, chunk length) per row
+    CASES = [
+        [(0, 128), (0, 5)],        # two fresh caches, ragged chunks
+        [(128, 50), (0, 128)],     # cached + fresh
+        [(256, 128), (128, 2)],    # both cached, ragged past and chunk
+        [(0, 1), (384, 77)],       # one-token fresh chunk next to a long past
+        [(130, 128), (7, 128)],    # non-aligned pasts, equal chunks (no input padding)
+    ]
+
+    def test_ragged_prefill_matches_single(self):
+        rng = random.Random(3)
+        for attn in ("sdpa", "eager"):
+            model = tiny_model(attn)
+            runner = TargetRunner(model, "cpu")
+            for case in self.CASES:
+                prompts = [[rng.randrange(256) for _ in range(p + t + 20)] for p, t in case]
+                batch_caches = [prefix_cache(runner, pr[:p]) for pr, (p, _) in zip(prompts, case)]
+                single_caches = [prefix_cache(runner, pr[:p]) for pr, (p, _) in zip(prompts, case)]
+                chunks = [pr[p:p + t] for pr, (p, t) in zip(prompts, case)]
+                pending = runner.prefill_batch(batch_caches, chunks, [p for p, _ in case])
+                new_caches = runner.scatter_prefill(pending, [True] * len(case))
+                for b, ((p, t), chunk) in enumerate(zip(case, chunks)):
+                    with torch.inference_mode():
+                        out = model(input_ids=torch.tensor([chunk]), past_key_values=single_caches[b],
+                                    use_cache=True)
+                    msg = f"{attn} {case} row {b}"
+                    torch.testing.assert_close(pending.logits[b], out.logits[0, -1],
+                                               atol=1e-4, rtol=1e-4, msg=msg)
+                    self.assertEqual(pending.tokens[b], int(torch.argmax(out.logits[0, -1])), msg)
+                    self.assertEqual(new_caches[b].get_seq_length(), p + t, msg)
+                    for (kb, vb), (ks, vs) in zip(cache_layers(new_caches[b]),
+                                                  cache_layers(out.past_key_values)):
+                        self.assertEqual(kb.shape, ks.shape, msg)          # no padding kept
+                        torch.testing.assert_close(kb, ks, atol=1e-5, rtol=1e-5, msg=msg)
+                        torch.testing.assert_close(vb, vs, atol=1e-5, rtol=1e-5, msg=msg)
+                    if batch_caches[b] is not None:
+                        self.assertIs(new_caches[b], batch_caches[b])       # same owner object
+
+    def test_partial_prompts_continue_exactly(self):
+        """Two long prompts advance 128 tokens per step side by side, with offset starts."""
+        model, rng = self.__class__._model(), random.Random(4)
+        ctx = SimpleNamespace(target=model, device="cpu", eos_id=0, max_active=8)
+        reqs = [{"request_id": f"L{i}", "arrival_ms": 0, "output_tokens": 6,
+                 "prompt_ids": [rng.randrange(256) for _ in range(n)]}
+                for i, n in enumerate([700, 333, 129, 768])]
+        ref = {r["request_id"]: reference_generate(model, r["prompt_ids"], r["output_tokens"], "cpu")
+               for r in reqs}
+        engine = make_engine(ctx, "batched_prefill")
+        self.assertEqual(run_engine(engine, {0: reqs[:1], 2: reqs[1:]}), ref)
+        c = engine.final_counters()
+        self.assertGreater(c["prefill_kv_pad_tokens"], 0)
+        self.assertLess(c["prefill_forwards"], c["prefill_chunks"])
+
+    def test_finished_rows_not_scattered(self):
+        runner = TargetRunner(self.__class__._model(), "cpu")
+        cached = prefix_cache(runner, list(range(1, 129)))
+        pending = runner.prefill_batch([cached, None], [[5, 6, 7], [8] * 10], [128, 0])
+        caches = runner.scatter_prefill(pending, [True, False])
+        self.assertEqual(caches[0].get_seq_length(), 131)
+        self.assertIsNone(caches[1])
+
+    @staticmethod
+    def _model():
+        return tiny_model("sdpa")
 
 
 if __name__ == "__main__":

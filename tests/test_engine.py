@@ -17,7 +17,7 @@ from submission import make_engine  # noqa: E402
 from tests.fake_model import FakeCausalLM, TableLM, context  # noqa: E402
 from two_clocks import greedy_argmax  # noqa: E402
 
-VARIANTS = ("baseline", "batched_decode")
+VARIANTS = ("baseline", "batched_decode", "batched_prefill")
 
 
 def req(rid, prompt, n, t=0.0):
@@ -186,7 +186,11 @@ class TestBatchedDecode(unittest.TestCase):
         self.assertIn("pack_host_ms", c)
 
     def test_caches_stay_unpadded_and_lengths_track(self):
-        engine = make_engine(context(FakeCausalLM()), "batched_decode")
+        for variant in ("batched_decode", "batched_prefill"):
+            self._check_unpadded(variant)
+
+    def _check_unpadded(self, variant):
+        engine = make_engine(context(FakeCausalLM()), variant)
         reqs = mixed_workload(1)
 
         def check(e):
@@ -210,6 +214,79 @@ class TestBatchedDecode(unittest.TestCase):
             run_steps(engine, {0: reqs[:4], 6: reqs[4:]})
             forwards[variant] = engine.final_counters()["target_forwards"]
         self.assertLess(forwards["batched_decode"], forwards["baseline"])
+
+
+class TestBatchedPrefill(unittest.TestCase):
+    def test_scheduler_picks_two_oldest_prefills(self):
+        from two_clocks.request import Phase, RequestState
+        from two_clocks.scheduler import FifoBatchedPrefillScheduler
+
+        def state(i, n, phase, pos=0):
+            r = RequestState(f"r{i}", 0.0, [1] * n, 4, seq=i, phase=phase, admit_seq=i)
+            r.prefill_pos = pos
+            return r
+        active = [state(3, 50, Phase.PREFILL), state(0, 10, Phase.DECODE),
+                  state(1, 400, Phase.PREFILL, pos=128), state(2, 300, Phase.PREFILL),
+                  state(4, 9, Phase.DECODE)]
+        plan = FifoBatchedPrefillScheduler(128, 2, 256).plan(active)
+        self.assertEqual([r.request_id for r in plan.decodes], ["r0", "r4"])
+        self.assertEqual([(c.request.request_id, c.start, c.end) for c in plan.prefills],
+                         [("r1", 128, 256), ("r2", 0, 128)])
+        self.assertIs(plan.prefill, plan.prefills[0])
+        small = FifoBatchedPrefillScheduler(128, 2, 256).plan([state(5, 3, Phase.PREFILL),
+                                                               state(6, 1, Phase.PREFILL)])
+        self.assertEqual([(c.start, c.end) for c in small.prefills], [(0, 3), (0, 1)])
+
+    def test_step_trace_ragged_chunks_and_counters(self):
+        model = FakeCausalLM()
+        engine = make_engine(context(model), "batched_prefill")
+        a, b, c = req("A", [1] * 5, 3), req("B", [2] * 300, 2), req("C", [3] * 130, 2)
+        log = run_steps(engine, {0: [a, b, c]})
+        self.assertEqual([[r for r, _ in s] for s in log], [["A"], ["A"], ["A", "B", "C"], ["B", "C"]])
+        self.assertEqual(model.calls, [
+            ((1, 2), 128),               # step0: A[0:5] (final) + B[0:128], both fresh caches
+            (1, 1), ((2, 3), 128),       # step1: A decode; B[128:256] + C[0:128] (C fresh, B cached)
+            (1, 1), ((2, 3), 44),        # step2: A last decode; B[256:300] + C[128:130], both final
+            ((2, 3), 1),                 # step3: B, C batched decode
+        ])
+        k = engine.final_counters()
+        self.assertEqual(k["prefill_forwards"], 3)
+        self.assertEqual(k["prefill_chunks"], 6)
+        self.assertEqual(k["prefill_tokens"], 5 + 128 + 128 + 128 + 44 + 2)
+        self.assertEqual(k["prefill_pad_tokens"], (128 - 5) + 0 + (44 - 2))
+        self.assertEqual(k["prefill_kv_pad_tokens"], 0 + 128 + 128)
+        self.assertEqual(k["max_prefill_batch"], 2)
+        self.assertAlmostEqual(k["prefill_batch_size_avg"], 2.0)
+        self.assertAlmostEqual(k["prefill_padding_overhead"], 165 / (435 + 165))
+        self.assertEqual(k["target_forwards"], len(model.calls))
+        truth = FakeCausalLM()
+        for r in (a, b, c):
+            self.assertEqual(collect(log)[r["request_id"]],
+                             truth.generate_alone(r["prompt_ids"], r["output_tokens"]))
+
+    def test_single_token_requests_finish_inside_batched_prefill(self):
+        reqs = [req("x", [4] * 7, 1), req("y", [5] * 200, 1), req("z", [6] * 3, 5)]
+        log = run_steps(make_engine(context(FakeCausalLM()), "batched_prefill"), {0: reqs})
+        truth = FakeCausalLM()
+        self.assertEqual(collect(log), {r["request_id"]: truth.generate_alone(r["prompt_ids"],
+                                                                            r["output_tokens"])
+                                        for r in reqs})
+
+    def test_baseline_counters_report_unbatched_prefill(self):
+        engine = make_engine(context(FakeCausalLM()), "baseline")
+        run_steps(engine, {0: [req("a", [1] * 300, 2)]})
+        k = engine.final_counters()
+        self.assertEqual((k["prefill_forwards"], k["prefill_chunks"], k["prefill_pad_tokens"]), (3, 3, 0))
+        self.assertAlmostEqual(k["prefill_batch_size_avg"], 1.0)
+
+    def test_fewer_forwards_than_batched_decode(self):
+        reqs = [req(f"b{i}", [i + 1] * n, 24) for i, n in enumerate([128, 512, 512, 256] * 3)]
+        forwards = {}
+        for variant in ("batched_decode", "batched_prefill"):
+            engine = make_engine(context(FakeCausalLM()), variant)
+            run_steps(engine, {0: reqs[:4], 3: reqs[4:8], 6: reqs[8:]})
+            forwards[variant] = engine.final_counters()["target_forwards"]
+        self.assertLess(forwards["batched_prefill"], forwards["batched_decode"])
 
 
 if __name__ == "__main__":

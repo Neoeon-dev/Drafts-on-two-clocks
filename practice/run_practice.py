@@ -2,6 +2,7 @@
 
 Development:  python -m practice.run_practice --trials 1 --variants baseline
 M1 check:     python -m practice.run_practice --trials 1 --variants baseline,batched_decode
+M2 check:     python -m practice.run_practice --trials 1 --variants baseline,batched_decode,batched_prefill
 Final:        python -m practice.run_practice --trials 3
 
 Exactness is always measured against practice/reference.py, an implementation
@@ -169,6 +170,7 @@ def main(argv=None) -> int:
                       + f"makespan={m['makespan_ms']:.1f}ms tok/s={m['output_tokens_per_s']:.1f} "
                       + f"fwd={m['engine_target_forwards']} "
                       f"dec_batch_avg={m['engine_decode_batch_size_avg']:.2f} "
+                      f"pre_batch_avg={m['engine_prefill_batch_size_avg']:.2f} "
                       + (f"peak={m['peak_allocated_mib']:.0f}MiB" if m["peak_allocated_mib"] else ""),
                       flush=True)
             out["workloads"][wl][variant] = {

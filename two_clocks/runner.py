@@ -41,6 +41,17 @@ class PendingBatch:
     logits: torch.Tensor | None = None   # [B, vocab] last-position logits (tests/diagnostics)
 
 
+@dataclass
+class PendingPrefill:
+    """Result of a batched prefill forward whose cache columns are not yet scattered."""
+    caches: list[Any]           # per-request caches before the chunk (None = fresh)
+    batch_cache: Any
+    tokens: list[int]           # greedy token after each row's last real position
+    logits: torch.Tensor        # [B, vocab] those rows' logits (tests/diagnostics)
+    past_len: int               # P: padded past length shared by all rows
+    chunk_lens: list[int]       # T_b
+
+
 class _GpuTimer:
     """Accumulates CUDA-event timings without synchronising; resolved later."""
 
@@ -80,7 +91,7 @@ class TargetRunner:
         self.device = torch.device(device)
         self.forwards = 0
         self.tokens_processed = 0
-        self.host_ms = {"pack": 0.0, "unpack": 0.0}
+        self.host_ms = {"pack": 0.0, "unpack": 0.0, "prefill_pack": 0.0, "prefill_unpack": 0.0}
         self._gpu = _GpuTimer(self.device.type == "cuda")
 
     # ---- single request (reference path) -------------------------------
@@ -157,9 +168,98 @@ class TargetRunner:
         self._gpu.stop("unpack", ev)
         self.host_ms["unpack"] += (time.perf_counter() - t0) * 1000.0
 
+    # ---- batched prefill (M2) ------------------------------------------
+    @torch.inference_mode()
+    def prefill_batch(self, caches: list[Any], chunks: list[list[int]],
+                      kv_lens: list[int]) -> PendingPrefill:
+        """One forward over B >= 2 prompt chunks with ragged lengths and ragged caches.
+
+        Row b's key/value sequence is laid out as
+            [ left pad (P - kv_b) | past_b (kv_b) | chunk_b (T_b) | right pad (Tmax - T_b) ]
+        with P = max kv_b and Tmax = max T_b. The past is left-padded inside a
+        temporary batch cache, and the new tokens are right-padded in input_ids.
+        Real queries never see padding: the past padding is masked, and the
+        trailing padding sits after them, so the causal mask hides it. Padded
+        queries always follow at least one real key in their row, so no
+        attention row is fully masked (no NaN from an all -inf softmax).
+        Position ids are each row's logical positions kv_b + i. Row b's
+        first-token logits are at query index T_b - 1.
+        """
+        bsz = len(chunks)
+        lens = [len(c) for c in chunks]
+        t_max, p_max = max(lens), max(kv_lens)
+        t0 = time.perf_counter()
+        # Small host->device copies first (see decode_batch).
+        input_ids = torch.tensor([c + [0] * (t_max - len(c)) for c in chunks],
+                                 dtype=torch.long, device=self.device)
+        position_ids = torch.tensor([[kv + i for i in range(t_max)] for kv in kv_lens],
+                                    dtype=torch.long, device=self.device)
+        attention_mask = torch.tensor(
+            [[0] * (p_max - kv) + [1] * (kv + t) + [0] * (t_max - t) for kv, t in zip(kv_lens, lens)],
+            dtype=torch.long, device=self.device)                         # [B, P + Tmax]
+        last_idx = torch.tensor([t - 1 for t in lens], dtype=torch.long, device=self.device)
+        rows = torch.arange(bsz, device=self.device)
+        ev = self._gpu.start()
+        batch_cache = None                       # all fresh: the model creates the cache
+        if p_max > 0:
+            ref = next(c for c in caches if c is not None and c.get_seq_length() > 0)
+            ref_layers = cache_layers(ref)
+            per_req = [cache_layers(c) if c is not None else None for c in caches]
+            batch_cache = type(ref)()
+            for layer, (rk, rv) in enumerate(ref_layers):
+                ks, vs = [], []
+                for b in range(bsz):
+                    if per_req[b] is None:       # fresh request: empty past, all padding
+                        ks.append(rk.new_zeros((0, rk.shape[1], rk.shape[3])))
+                        vs.append(rv.new_zeros((0, rv.shape[1], rv.shape[3])))
+                    else:
+                        ks.append(per_req[b][layer][0][0].transpose(0, 1))
+                        vs.append(per_req[b][layer][1][0].transpose(0, 1))
+                k = pad_sequence(ks, batch_first=True, padding_side="left").transpose(1, 2)
+                v = pad_sequence(vs, batch_first=True, padding_side="left").transpose(1, 2)
+                batch_cache.update(k.contiguous(), v.contiguous(), layer)
+        self._gpu.stop("prefill_pack", ev)
+        self.host_ms["prefill_pack"] += (time.perf_counter() - t0) * 1000.0
+
+        out = self.model(input_ids=input_ids, attention_mask=attention_mask,
+                         position_ids=position_ids, past_key_values=batch_cache, use_cache=True)
+        last = out.logits[rows, last_idx]                                 # [B, vocab]
+        tokens = [int(t) for t in torch.argmax(last, dim=-1).tolist()]   # one sync
+        self.forwards += 1
+        self.tokens_processed += sum(lens)
+        return PendingPrefill(caches, out.past_key_values, tokens, last, p_max, lens)
+
+    @torch.inference_mode()
+    def scatter_prefill(self, pending: PendingPrefill, keep: list[bool]) -> list[Any]:
+        """Append row b's real new K/V columns [P, P + T_b) to its own cache.
+
+        Fresh requests get a new cache holding a compact copy, so no request
+        cache aliases the padded batch tensors. Returns the per-request caches
+        (None where keep is False).
+        """
+        t0 = time.perf_counter()
+        ev = self._gpu.start()
+        p = pending.past_len
+        result: list[Any] = [None] * len(pending.caches)
+        layers = cache_layers(pending.batch_cache)
+        for b, cache in enumerate(pending.caches):
+            if not keep[b]:
+                continue
+            t = pending.chunk_lens[b]
+            if cache is None:
+                cache = type(pending.batch_cache)()
+            for layer, (k, v) in enumerate(layers):
+                cache.update(k[b:b + 1, :, p:p + t, :].contiguous(),
+                             v[b:b + 1, :, p:p + t, :].contiguous(), layer)
+            result[b] = cache
+        pending.batch_cache = None
+        self._gpu.stop("prefill_unpack", ev)
+        self.host_ms["prefill_unpack"] += (time.perf_counter() - t0) * 1000.0
+        return result
+
     def timing_counters(self) -> dict[str, float]:
         """Pack/unpack overhead. GPU values need a prior device synchronisation."""
-        out = {"pack_host_ms": self.host_ms["pack"], "unpack_host_ms": self.host_ms["unpack"]}
+        out = {f"{name}_host_ms": ms for name, ms in self.host_ms.items()}
         for name, ms in self._gpu.resolve().items():
             out[f"{name}_gpu_ms"] = ms
         return out

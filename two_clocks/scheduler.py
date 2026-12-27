@@ -27,6 +27,9 @@ class PrefillChunk:
 class StepPlan:
     decodes: list[RequestState] = field(default_factory=list)   # executed in list order
     prefill: PrefillChunk | None = None                        # executed after decodes
+    # M2 only: chunks run together in one batched prefill forward. M0/M1 engines
+    # read `prefill` and ignore this list.
+    prefills: list[PrefillChunk] = field(default_factory=list)
 
 
 class Scheduler:
@@ -66,4 +69,35 @@ class FifoChunkedScheduler(Scheduler):
                 end = min(start + self.chunk_size, len(r.prompt_ids))
                 plan.prefill = PrefillChunk(r, start, end)
                 break
+        return plan
+
+
+class FifoBatchedPrefillScheduler(FifoChunkedScheduler):
+    """M2 policy: same admission and decode order as the reference, but the
+    prefill phase takes up to `max_prefill_requests` prefilling requests in
+    admission order, each with up to `chunk_size` prompt tokens, capped at
+    `max_prefill_tokens` useful tokens per step.
+    """
+
+    def __init__(self, chunk_size: int = 128, max_prefill_requests: int = 2,
+                 max_prefill_tokens: int = 256):
+        super().__init__(chunk_size)
+        if max_prefill_requests < 1 or max_prefill_tokens < 1:
+            raise ValueError("prefill limits must be positive")
+        self.max_prefill_requests = max_prefill_requests
+        self.max_prefill_tokens = max_prefill_tokens
+
+    def plan(self, active):
+        ordered = sorted(active, key=lambda r: r.admit_seq)
+        plan = StepPlan(decodes=[r for r in ordered if r.phase is Phase.DECODE])
+        budget = self.max_prefill_tokens
+        for r in ordered:
+            if len(plan.prefills) == self.max_prefill_requests or budget == 0:
+                break
+            if r.phase is Phase.PREFILL:
+                start = r.prefill_pos
+                end = min(start + self.chunk_size, len(r.prompt_ids), start + budget)
+                plan.prefills.append(PrefillChunk(r, start, end))
+                budget -= end - start
+        plan.prefill = plan.prefills[0] if plan.prefills else None
         return plan
