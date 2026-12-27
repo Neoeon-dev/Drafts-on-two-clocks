@@ -1,7 +1,11 @@
 """Practice replay: warmup + N timed trials per (workload, variant), raw JSON out.
 
 Development:  python -m practice.run_practice --trials 1 --variants baseline
+M1 check:     python -m practice.run_practice --trials 1 --variants baseline,batched_decode
 Final:        python -m practice.run_practice --trials 3
+
+Exactness is always measured against practice/reference.py, an implementation
+independent of the engine. It is never taken from a candidate variant's output.
 """
 from __future__ import annotations
 
@@ -17,7 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from practice.metrics import exact_fraction, median_summary, trial_metrics  # noqa: E402
-from practice.oracle import oracle_tokens  # noqa: E402
+from practice.reference import ReferenceStore, reference_meta  # noqa: E402
 from practice.replay import replay  # noqa: E402
 
 TARGET = "Qwen/Qwen2.5-1.5B"
@@ -74,7 +78,7 @@ def timed_trial(make, fixture: list[dict], pressure: bool, device: str) -> dict:
               "scheduled_arrival_ms": result["scheduled_arrival_ms"],
               "commit_ms": result["commit_ms"]}
     extra = {"trigger_ms": result["trigger_ms"], "steps": result["steps"],
-             "steady_ids": result["steady_ids"], "engine_counters": dict(engine.counters)}
+             "steady_ids": result["steady_ids"], "engine_counters": engine.final_counters()}
     return record, extra
 
 
@@ -90,8 +94,12 @@ def main(argv=None) -> int:
     ap.add_argument("--dtype", default="float16", choices=["float16", "float32"],
                     help="float16 is the pinned precision; float32 only for CPU debugging")
     ap.add_argument("--model-path", default=None, help="local checkpoint dir (debug only)")
-    ap.add_argument("--no-oracle", action="store_true",
-                    help="skip the run-each-request-alone reference check")
+    ap.add_argument("--reference-cache", type=Path, default=ROOT / "results" / "reference-cache.json",
+                    help="stored reference outputs, reused only when model/precision/impl/inputs match")
+    ap.add_argument("--no-reference-cache", action="store_true",
+                    help="compute reference outputs fresh and do not store them")
+    ap.add_argument("--no-reference", action="store_true",
+                    help="skip exactness entirely (exact_fraction is null; no fallback reference)")
     args = ap.parse_args(argv)
 
     import torch
@@ -119,31 +127,48 @@ def main(argv=None) -> int:
                       "device": args.device, "inputs": args.inputs.name},
            "workloads": {}}
 
+    store = None
+    if not args.no_reference:
+        store = ReferenceStore(None if args.no_reference_cache else args.reference_cache,
+                               reference_meta(env))
+        if store.invalidated:
+            print("reference cache metadata differs: recomputing reference outputs", file=sys.stderr)
+        out["reference"] = {"meta": store.meta, "per_workload": {}}
+
     for wl in workloads:
         fixture = inputs[wl]
         pressure = wl == "pressure"
         out["workloads"][wl] = {}
         reference, ref_kind = None, None
-        if not args.no_oracle:
-            reference = oracle_tokens(lambda: make_engine(context, "baseline"), fixture)
-            ref_kind = "oracle_run_alone"
+        if store is not None:
+            hits, misses = store.hits, store.misses
+            reference = store.outputs(context.target, args.device, fixture)
+            store.save()
+            ref_kind = store.meta["reference_impl"]
+            out["reference"]["per_workload"][wl] = {
+                "token_ids": reference, "cache_hits": store.hits - hits,
+                "computed": store.misses - misses}
         for variant in variants:
             make = lambda v=variant: make_engine(context, v)  # noqa: E731
             replay(make(), WARMUP, pressure=False)            # warmup, untimed
             trials, metrics, extras = [], [], []
             for i in range(args.trials):
                 record, extra = timed_trial(make, fixture, pressure, args.device)
-                if reference is None:                          # fall back to first baseline trial
-                    reference, ref_kind = record["token_ids"], f"{variant}_trial0"
                 m = trial_metrics(record, extra["steady_ids"] if pressure else None)
-                m["exact_fraction"] = exact_fraction(record["token_ids"], reference)
+                m["exact_fraction"] = (exact_fraction(record["token_ids"], reference)
+                                       if reference is not None else None)
+                m.update({f"engine_{k}": v for k, v in extra["engine_counters"].items()})
                 trials.append(record)
                 metrics.append(m)
                 extras.append(extra)
                 print(f"[{wl}/{variant} trial {i + 1}/{args.trials}] "
-                      f"exact={m['exact_fraction']:.3f} ttft_p95={m['ttft_p95_ms']:.1f}ms "
+                      + ("exact=n/a " if m["exact_fraction"] is None
+                         else f"exact={m['exact_fraction']:.3f} ")
+                      + f"ttft_p95={m['ttft_p95_ms']:.1f}ms "
                       + (f"worst_gap_p95={m['pressure_worst_gap_p95_ms']:.1f}ms " if pressure else "")
                       + f"makespan={m['makespan_ms']:.1f}ms tok/s={m['output_tokens_per_s']:.1f} "
+                      + f"fwd={m['engine_target_forwards']} "
+                      f"dec_batch_avg={m['engine_decode_batch_size_avg']:.2f} "
                       + (f"peak={m['peak_allocated_mib']:.0f}MiB" if m["peak_allocated_mib"] else ""),
                       flush=True)
             out["workloads"][wl][variant] = {

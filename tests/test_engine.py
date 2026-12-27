@@ -12,26 +12,38 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from practice.oracle import oracle_tokens  # noqa: E402
+from practice.reference import reference_generate  # noqa: E402
 from submission import make_engine  # noqa: E402
 from tests.fake_model import FakeCausalLM, TableLM, context  # noqa: E402
 from two_clocks import greedy_argmax  # noqa: E402
+
+VARIANTS = ("baseline", "batched_decode")
 
 
 def req(rid, prompt, n, t=0.0):
     return {"request_id": rid, "arrival_ms": t, "prompt_ids": list(prompt), "output_tokens": n}
 
 
-def run_steps(engine, arrivals_by_step, max_steps=10_000):
+def run_steps(engine, arrivals_by_step, max_steps=10_000, on_step=None):
     """Drive an engine; returns list of per-step emission lists."""
     log = []
     for i in range(max_steps):
         emitted = []
         engine.step(arrivals_by_step.get(i, []), lambda r, t: emitted.append((r, t)))
         log.append(emitted)
+        if on_step:
+            on_step(engine)
         if engine.idle and i >= max(arrivals_by_step, default=0):
             return log
     raise AssertionError("engine did not finish")
+
+
+def collect(log):
+    out = {}
+    for step in log:
+        for r, t in step:
+            out.setdefault(r, []).append(t)
+    return out
 
 
 class TestGreedy(unittest.TestCase):
@@ -39,6 +51,8 @@ class TestGreedy(unittest.TestCase):
         for dtype in (torch.float32, torch.float16):
             self.assertEqual(greedy_argmax(torch.tensor([0, 4, 0, 4, 1], dtype=dtype)), 1)
             self.assertEqual(greedy_argmax(torch.tensor([7, 7, 7], dtype=dtype)), 0)
+            batch = torch.tensor([[0, 3, 3], [5, 5, 1]], dtype=dtype)
+            self.assertEqual(torch.argmax(batch, dim=-1).tolist(), [1, 0])  # batched path
 
     def test_returns_python_int(self):
         self.assertIs(type(greedy_argmax(torch.tensor([0.0, 1.0]))), int)
@@ -48,15 +62,14 @@ class TestCanary(unittest.TestCase):
     def test_adapter_canary(self):
         canary = json.loads((ROOT / "adapter-canary.json").read_text())
         r = canary["request"]
-        model = TableLM(len(r["prompt_ids"]), canary["next_token_logits"])
-        engine = make_engine(context(model), "optimized")
-        log = run_steps(engine, {0: [dict(r)]})
-        tokens = [t for step in log for (_, t) in step]
-        # Includes an argmax tie (2 vs 6 -> 2) and EOS (0) that must not stop generation.
-        self.assertEqual(tokens, canary["expected_token_ids"])
+        for variant in ("optimized", "ablation") + VARIANTS:
+            model = TableLM(len(r["prompt_ids"]), canary["next_token_logits"])
+            log = run_steps(make_engine(context(model), variant), {0: [dict(r)]})
+            # Includes an argmax tie (2 vs 6 -> 2) and EOS (0) that must not stop generation.
+            self.assertEqual(collect(log)["adapter-canary"], canary["expected_token_ids"], variant)
 
 
-class TestSchedule(unittest.TestCase):
+class TestBaselineSchedule(unittest.TestCase):
     def test_step_order_and_chunks(self):
         model = FakeCausalLM()
         engine = make_engine(context(model), "baseline")
@@ -83,68 +96,120 @@ class TestSchedule(unittest.TestCase):
                           ["r1", "r2"], ["r2"]])
         self.assertEqual(model.calls[:5], [(10, 5), (10, 1), (11, 5), (10, 1), (11, 1)])
 
+
+class TestCommonBehaviour(unittest.TestCase):
+    """Properties every variant must keep."""
+
     def test_fifo_and_max_active(self):
-        model = FakeCausalLM()
-        ctx = context(model, max_active=8)
-        engine = make_engine(ctx, "baseline")
-        reqs = [req(f"r{i}", [i + 1] * 3, 5) for i in range(11)]
-        first_seen, peak_active, step = [], 0, 0
-        pending = {0: reqs}
-        while True:
-            em = []
-            engine.step(pending.pop(step, []), lambda r, t: em.append(r))
-            peak_active = max(peak_active, len(engine.active))
-            for r in em:
-                if r not in first_seen:
-                    first_seen.append(r)
-            step += 1
-            if engine.idle:
-                break
-        self.assertLessEqual(peak_active, 8)
-        self.assertEqual(first_seen, [r["request_id"] for r in reqs])
+        for variant in VARIANTS:
+            engine = make_engine(context(FakeCausalLM(), max_active=8), variant)
+            reqs = [req(f"r{i}", [i + 1] * 3, 5) for i in range(11)]
+            first_seen, peak = [], [0]
+
+            def watch(e):
+                peak[0] = max(peak[0], len(e.active))
+            for step in run_steps(engine, {0: reqs}, on_step=watch):
+                for r, _ in step:
+                    if r not in first_seen:
+                        first_seen.append(r)
+            self.assertLessEqual(peak[0], 8, variant)
+            self.assertEqual(first_seen, [r["request_id"] for r in reqs], variant)
 
     def test_budget_eos_and_single_token(self):
-        model = FakeCausalLM()
-        engine = make_engine(context(model), "baseline")
-        reqs = [req("one", [3], 1), req("long", [4] * 129, 64), req("mid", [9] * 128, 17)]
-        log = run_steps(engine, {0: reqs})
-        out = {}
-        for step in log:
-            per_step = {}
-            for r, t in step:
-                out.setdefault(r, []).append(t)
-                per_step[r] = per_step.get(r, 0) + 1
-            self.assertTrue(all(v <= 1 for v in per_step.values()))
-        self.assertEqual({k: len(v) for k, v in out.items()}, {"one": 1, "long": 64, "mid": 17})
-        self.assertIn(0, out["long"])  # EOS (id 0) appeared and generation continued
+        for variant in VARIANTS:
+            engine = make_engine(context(FakeCausalLM()), variant)
+            reqs = [req("one", [3], 1), req("long", [4] * 129, 64), req("mid", [9] * 128, 17)]
+            log = run_steps(engine, {0: reqs})
+            for step in log:
+                names = [r for r, _ in step]
+                self.assertEqual(len(names), len(set(names)))   # <= 1 commit per request per step
+            out = collect(log)
+            self.assertEqual({k: len(v) for k, v in out.items()},
+                             {"one": 1, "long": 64, "mid": 17}, variant)
+            self.assertIn(0, out["long"])  # EOS (id 0) appeared and generation continued
 
 
-class TestMatchesRunAlone(unittest.TestCase):
-    def test_concurrent_equals_isolated(self):
-        rng = random.Random(0)
-        lengths = [1, 2, 127, 128, 129, 255, 256, 300, 768, 64, 5, 700]
-        reqs = [req(f"q{i}", [rng.randrange(1, 64) for _ in range(n)], rng.randint(1, 64))
-                for i, n in enumerate(lengths)]
-        # Also a repeated prompt and a shared prefix.
-        reqs.append(req("dup", reqs[8]["prompt_ids"], 10))
-        reqs.append(req("pref", reqs[8]["prompt_ids"][:400] + [1, 2, 3], 12))
+def mixed_workload(seed=0):
+    rng = random.Random(seed)
+    lengths = [1, 2, 127, 128, 129, 255, 256, 300, 768, 64, 5, 700]
+    reqs = [req(f"q{i}", [rng.randrange(1, 64) for _ in range(n)], rng.randint(1, 64))
+            for i, n in enumerate(lengths)]
+    reqs.append(req("dup", reqs[8]["prompt_ids"], 10))                       # repeated prompt
+    reqs.append(req("pref", reqs[8]["prompt_ids"][:400] + [1, 2, 3], 12))    # shared prefix
+    reqs.append(req("tiny", [7], 1))
+    return reqs
+
+
+class TestExactness(unittest.TestCase):
+    def test_reference_matches_ground_truth(self):
         model = FakeCausalLM()
-        ref = oracle_tokens(lambda: make_engine(context(FakeCausalLM()), "baseline"), reqs)
-        # Independent check of the reference: recompute greedy over the full history.
-        for r in reqs:
-            hist = list(r["prompt_ids"])
-            expect = []
-            for _ in range(r["output_tokens"]):
-                expect.append(model.next_token(hist))
-                hist.append(expect[-1])
-            self.assertEqual(ref[r["request_id"]], expect, r["request_id"])
-        engine = make_engine(context(model), "baseline")
-        staggered = {0: reqs[:4], 3: reqs[4:9], 7: reqs[9:]}
-        got = {}
-        for step in run_steps(engine, staggered):
-            for r, t in step:
-                got.setdefault(r, []).append(t)
-        self.assertEqual(got, ref)
+        for r in mixed_workload():
+            self.assertEqual(reference_generate(model, r["prompt_ids"], r["output_tokens"], "cpu"),
+                             model.generate_alone(r["prompt_ids"], r["output_tokens"]))
+
+    def test_variants_match_ground_truth_with_dynamic_arrivals(self):
+        reqs = mixed_workload()
+        truth = {r["request_id"]: FakeCausalLM().generate_alone(r["prompt_ids"], r["output_tokens"])
+                 for r in reqs}
+        staggered = {0: reqs[:4], 3: reqs[4:9], 7: reqs[9:13], 40: reqs[13:]}
+        logs = {}
+        for variant in VARIANTS:
+            logs[variant] = run_steps(make_engine(context(FakeCausalLM()), variant), staggered)
+            self.assertEqual(collect(logs[variant]), truth, variant)
+        # Same scheduling: identical per-step emission order (same commits, same steps).
+        self.assertEqual(logs["baseline"], logs["batched_decode"])
+
+
+class TestBatchedDecode(unittest.TestCase):
+    def test_one_forward_per_decode_step(self):
+        model = FakeCausalLM()
+        engine = make_engine(context(model), "batched_decode")
+        reqs = [req(f"r{i}", [10 + i] * (5 + 40 * i), 4) for i in range(3)]
+        log = run_steps(engine, {0: reqs[:1], 1: reqs[1:]})
+        self.assertEqual([[r for r, _ in s] for s in log],
+                         [["r0"], ["r0", "r1"], ["r0", "r1", "r2"], ["r0", "r1", "r2"],
+                          ["r1", "r2"], ["r2"]])
+        self.assertEqual(model.calls, [
+            (10, 5),                                  # step0: r0 prefill
+            (10, 1), (11, 45),                        # step1: batch of one -> single path; r1 prefill
+            ((10, 11), 1), (12, 85),                  # step2: batched decode (r0, r1); r2 prefill
+            ((10, 11, 12), 1),                        # step3: r0 finishes inside the batch
+            ((11, 12), 1),                            # step4: r1 finishes
+            (12, 1),                                  # step5: r2 alone
+        ])
+        c = engine.final_counters()
+        self.assertEqual(c["target_forwards"], len(model.calls))
+        self.assertEqual(c["decode_batches"], 5)
+        self.assertEqual(c["decoded_tokens"], 9)
+        self.assertAlmostEqual(c["decode_batch_size_avg"], 9 / 5)
+        self.assertEqual(c["max_decode_batch"], 3)
+        self.assertIn("pack_host_ms", c)
+
+    def test_caches_stay_unpadded_and_lengths_track(self):
+        engine = make_engine(context(FakeCausalLM()), "batched_decode")
+        reqs = mixed_workload(1)
+
+        def check(e):
+            for r in e.active:
+                if r.cache is None:
+                    continue
+                self.assertEqual(r.cache.get_seq_length(), r.kv_len, r.request_id)
+                for layer in r.cache.layers:
+                    self.assertEqual(layer.keys.shape[0], 1)          # own batch row only
+                    self.assertTrue(bool((layer.keys > 0).all()))     # no zero padding inside
+                expect = r.prefill_pos + max(0, len(r.emitted) - 1)
+                self.assertEqual(r.kv_len, expect, r.request_id)
+        run_steps(engine, {0: reqs[:8], 5: reqs[8:]}, on_step=check)
+
+    def test_fewer_forwards_than_baseline(self):
+        reqs = [req(f"s{i}", [i + 1] * 128, 48) for i in range(4)] + \
+               [req(f"p{i}", [i + 9] * 768, 16) for i in range(2)]
+        forwards = {}
+        for variant in VARIANTS:
+            engine = make_engine(context(FakeCausalLM()), variant)
+            run_steps(engine, {0: reqs[:4], 6: reqs[4:]})
+            forwards[variant] = engine.final_counters()["target_forwards"]
+        self.assertLess(forwards["batched_decode"], forwards["baseline"])
 
 
 if __name__ == "__main__":
