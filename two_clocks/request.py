@@ -23,6 +23,7 @@ class RequestState:
     phase: Phase = Phase.WAITING
     admit_seq: int = -1               # admission order (decode order key)
     prefill_pos: int = 0              # number of prompt tokens already in the cache
+    kv_len: int = 0                   # valid tokens in this request's KV cache (= next position id)
     emitted: list[int] = field(default_factory=list)
     cache: Any = None                 # model-specific KV cache, owned by this request only
 

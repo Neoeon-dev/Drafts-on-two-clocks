@@ -1,4 +1,4 @@
-# Running the baseline (phase 1)
+# Running the engine (M0 baseline, M1 batched decode)
 
 ## Layout
 
@@ -6,13 +6,13 @@
 | --- | --- |
 | `submission.py` | Judge adapter: `make_engine(context, variant)` (`optimized`, `ablation`, `baseline`). |
 | `two_clocks/request.py` | Per-request state; each request owns its KV cache. |
-| `two_clocks/runner.py` | One-request forward + exact greedy argmax (lowest ID wins ties). |
+| `two_clocks/runner.py` | One-request forward (`forward`), batched decode (`decode_batch` + `scatter`), exact greedy argmax. |
 | `two_clocks/scheduler.py` | Policy: FIFO admission (≤ 8 active), step plan = decodes in admission order, then one 128-token prefill chunk. |
-| `two_clocks/engine.py` | Executes plans, emits each token as soon as it is host-ready, budget-only termination. |
-| `two_clocks/variants.py` | Variant registry. `optimized`/`ablation` currently alias the baseline. |
+| `two_clocks/engine.py` | `Engine` (baseline: per-request decodes) and `BatchedDecodeEngine` (M1: one decode forward per step). |
+| `two_clocks/variants.py` | Variant registry: `baseline`, `batched_decode`; `optimized`/`ablation` still alias the baseline. |
 | `practice/replay.py` | Timed replay of one trace (arrival release, pressure trigger, callback checks, 90 s deadline). |
 | `practice/metrics.py` | TTFT, inter-token latency, pressure worst gap, makespan, throughput, nearest-rank p95. |
-| `practice/oracle.py` | Reference tokens: each request run alone with the same chunking. |
+| `practice/reference.py` | Independent target-only reference (does not import the engine) + reusable on-disk store. |
 | `practice/run_practice.py` | CLI: warmup + N trials per workload/variant → `results/practice.json`. |
 | `tests/` | CPU tests (`unittest`); `test_tiny_qwen.py` needs transformers. |
 
@@ -44,3 +44,72 @@ T4/FP16/torch/transformers setup.
 `peak_allocated_mib`, `token_ids`, `scheduled_arrival_ms` and `commit_ms`, with times
 in milliseconds from the start of the replay. Sibling keys `trial_metrics`, `trial_info`
 and `summary_median` hold the derived metrics, engine counters and medians across trials.
+
+## M1 · batched decode
+
+One-trial comparison on the two participant-kit workloads (Colab T4, after setup and `prepare_inputs.py`):
+
+```bash
+python -m practice.run_practice --trials 1 --variants baseline,batched_decode --out results/m1-dev.json
+```
+
+Each step still decodes every decoding request and then runs one 128-token prefill chunk for
+the oldest prefilling request. The decodes now share **one** target forward:
+
+1. **Pack.** Each request's K/V (`[1, H, L_b, D]` per layer) is left-padded to `max L_b` into a
+   temporary batch cache.
+2. **Forward.** It runs with `input_ids [B,1]`, a 2-D `attention_mask` that is 0 on the padding,
+   and `position_ids = L_b`, so RoPE sees each request's logical position. There is one argmax and
+   one device sync for the whole batch.
+3. **Commit.** Tokens are emitted in admission order right after that sync.
+4. **Scatter.** Only the new last column is appended to each continuing request's own cache.
+   Requests that finished skip it, and the padded batch cache is dropped.
+
+A batch of one uses the single-request path, which is identical to the baseline.
+
+Counters (in `trial_info[i].engine_counters` and as `engine_*` in `trial_metrics`):
+
+| Counter | Meaning |
+| --- | --- |
+| `target_forwards` | All target forward passes, prefill and decode. |
+| `decode_batches` | Decode forwards. |
+| `decoded_tokens` | Tokens produced by decode forwards. |
+| `decode_batch_size_avg`, `max_decode_batch` | Average and largest decode batch. |
+| `pack_host_ms`, `unpack_host_ms` | Host (CPU launch) time spent packing and scattering. |
+| `pack_gpu_ms`, `unpack_gpu_ms` | CUDA-event time, read after the replay's final sync, so no extra syncs. |
+
+### Exactness reference
+
+`practice/reference.py` reimplements the oracle rule on its own: each request runs alone in
+128-token chunks, the first token is the argmax of the final chunk, ties go to the lowest ID,
+and EOS counts as an ordinary token. Outputs are stored in `results/reference-cache.json` and
+reused only when all of these match:
+
+- target, revision and dtype
+- the reference source hash
+- the GPU, torch and transformers versions
+- the request's prompt tokens and output budget (a SHA-256 key)
+
+`--no-reference-cache` recomputes the outputs. `--no-reference` skips exactness and leaves
+`exact_fraction` as `null`. The runner has no fallback that uses a candidate's own output as the
+reference.
+
+### Numerical notes and limits
+
+- **Batched decode is not guaranteed bit-identical to single-request decode in FP16 on a GPU.**
+  - The batched projections and the lm_head run as GEMMs with M=B rather than M=1, so cuBLAS may
+    pick different kernels and accumulation orders.
+  - SDPA gets an explicit padding mask and a longer key length, so it may choose a different
+    backend or reduction order.
+  - The difference is usually around 1e-3 in the logits. That only changes a token when two logits
+    are nearly tied, but one flipped token changes the rest of that request.
+  - The CPU tests show agreement to 1e-4 in FP32. **Only a T4 run against the reference measures the
+    real FP16 exact fraction.** Treat `exact < 1.0` for `batched_decode` as this effect, and debug it
+    from the first differing position.
+- **Memory.** Packing copies every decoding request's cache once per step. The cost scales with
+  the total context length of those requests, and peak memory briefly holds both copies. Scatter
+  then does `B × layers × 2` small concatenations.
+- **No new prefill strategy.** Prefill stays one request per forward. There is no batched prefill,
+  speculation or adaptive scheduling yet.
+- **The library API is evolving.** Transformers 5.27 warns that `past_key_values` is being renamed
+  `cache`. The pinned 5.15.1 is expected to accept it, but this hasn't been run yet.
