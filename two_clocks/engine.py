@@ -47,6 +47,21 @@ class Engine:
     def idle(self) -> bool:
         return not self.waiting and not self.active
 
+    def describe(self) -> dict:
+        """The engine's actual configuration, read from the live objects."""
+        sched = self.scheduler
+        chunk = getattr(sched, "chunk_size", None)
+        return {
+            "engine": type(self).__name__,
+            "scheduler": type(sched).__name__,
+            "decode": "batched" if isinstance(self, BatchedDecodeEngine) else "per_request",
+            "prefill": "batched" if isinstance(self, BatchedPrefillEngine) else "single_chunk",
+            "prefill_chunk": chunk,
+            "max_prefill_requests": getattr(sched, "max_prefill_requests", 1),
+            "max_prefill_tokens": getattr(sched, "max_prefill_tokens", chunk),
+            "max_active": self.max_active,
+        }
+
     def final_counters(self) -> dict:
         """Counters for reports. Call after the device is synchronised."""
         c = dict(self.counters)
@@ -147,8 +162,9 @@ class BatchedPrefillEngine(BatchedDecodeEngine):
     """M2: M1 batched decode, then up to two prefill chunks in one forward.
 
     Order per step is unchanged: all decodes first (one batched forward), then
-    the prefill phase. The scheduler picks up to two prefilling requests in
-    admission order, each with up to 128 prompt tokens (<= 256 useful tokens).
+    the prefill phase. The scheduler picks prefilling requests in admission
+    order (`batched_prefill`: up to two x 128 tokens, <= 256 useful tokens;
+    M3 variants change only those limits).
     A single selected chunk uses the reference single-request path.
     """
 

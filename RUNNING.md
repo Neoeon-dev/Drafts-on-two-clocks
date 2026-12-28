@@ -9,7 +9,7 @@
 | `two_clocks/runner.py` | One-request forward (`forward`), batched decode (`decode_batch` + `scatter`), batched prefill (`prefill_batch` + `scatter_prefill`), exact greedy argmax. |
 | `two_clocks/scheduler.py` | `FifoChunkedScheduler` (reference: one 128-token prefill chunk per step) and `FifoBatchedPrefillScheduler` (M2: up to two). |
 | `two_clocks/engine.py` | `Engine` (baseline), `BatchedDecodeEngine` (M1: one decode forward per step), `BatchedPrefillEngine` (M2: plus batched prefill). |
-| `two_clocks/variants.py` | Variant registry: `baseline`, `batched_decode`, `batched_prefill`; `optimized`/`ablation` still alias the baseline. |
+| `two_clocks/variants.py` | Variant registry: `baseline`, `batched_decode`, `batched_prefill`, `chunk64`, `chunk256`; `optimized`/`ablation` still alias the baseline. |
 | `practice/replay.py` | Timed replay of one trace (arrival release, pressure trigger, callback checks, 90 s deadline). |
 | `practice/metrics.py` | TTFT, inter-token latency, pressure worst gap, makespan, throughput, nearest-rank p95. |
 | `practice/reference.py` | Independent target-only reference (does not import the engine) + reusable on-disk store. |
@@ -179,3 +179,47 @@ New counters, which M0 and M1 also report (as batch size 1 with no padding):
   `practice/reference.py`. On Windows with `core.autocrlf=true`, the checked-out file has CRLF line
   endings and a different hash, so the cache recomputes. Colab and Linux checkouts match the
   committed file (`5073c123…`), so existing T4 `reference-cache.json` files are reused.
+
+## M3 · fixed prefill chunk sizes
+
+One-trial comparison on both public workloads (Colab T4):
+
+```bash
+python -m practice.run_practice --trials 1 --variants batched_prefill,chunk64,chunk256 --out results/m3-dev.json
+```
+
+| Variant | Prefill chunk | Max prefill requests | Useful prefill tokens per step |
+| --- | ---: | ---: | ---: |
+| `chunk64` | 64 | 2 | 128 |
+| `batched_prefill` (M2) | 128 | 2 | 256 |
+| `chunk256` | 256 | 2 | 512 |
+
+All three use the same `BatchedPrefillEngine`, `FifoBatchedPrefillScheduler` and `TargetRunner`.
+`variants.batched_prefill_builder(chunk, max_requests, max_tokens)` changes only the scheduler's
+limits. FIFO admission, batched decode, decode-before-prefill, masks, position IDs and per-request
+caches are unchanged.
+
+Each variant's actual configuration is read from the live engine (`Engine.describe()`) and
+recorded at `workloads.<wl>.<variant>.config`: engine, scheduler, decode and prefill mode,
+`prefill_chunk`, `max_prefill_requests`, `max_prefill_tokens` and `max_active`.
+
+**Exactness.** The oracle and `practice/reference.py` keep the 128-token chunk (`config.reference_chunk`).
+`chunk64` and `chunk256` split prompts at different positions, so their FP16 rounding can differ
+from the reference. Their `exact_fraction` measures that effect directly. The tiny-Qwen tests check
+that they are exact against `reference_generate(..., chunk=64/256)`, so any T4 mismatch comes from
+rounding differences caused by the chunk grid, not from an engine bug.
+
+### Runner reliability
+
+- **Upfront validation.** Variant names, duplicate entries, workload names, `--trials` and the
+  inputs file are all checked before the model loads. Exit code 2 lists every problem.
+- **Incremental saves.** `--out` is written atomically (a temporary file, then `os.replace`) after
+  the reference step and after every trial, always after the replay clock has stopped.
+- **Failure isolation.**
+  - If a variant raises (for example OOM or a replay error), its completed trials stay in the file.
+    Its entry gets `"status": "failed"` and an `"error"`, and the run continues with the remaining
+    variants and workloads.
+  - The exit code is 1 if anything failed.
+  - Entries that finished get `"status": "complete"`.
+- **`--resume`.** It keeps completed entries from an existing `--out` with the same environment and
+  trial count, and runs only the missing or failed ones.

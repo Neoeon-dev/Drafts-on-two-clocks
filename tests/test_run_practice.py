@@ -1,0 +1,147 @@
+"""Practice runner reliability: upfront validation, incremental saves, resume. CPU only."""
+from __future__ import annotations
+
+import io
+import json
+import random
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import practice.run_practice as rp  # noqa: E402
+from tests.fake_model import FakeCausalLM, context  # noqa: E402
+
+ENV = {"gpu": "cpu-fake", "torch": "n/a", "transformers": "n/a", "target": rp.TARGET,
+       "dtype": "fake", "target_revision": rp.TARGET_REVISION, "official_environment": False}
+
+
+def tiny_inputs(path: Path) -> None:
+    rng = random.Random(0)
+
+    def r(rid, n, out, t, steady=False):
+        return {"request_id": rid, "arrival_ms": t, "prompt_ids": [rng.randrange(1, 64) for _ in range(n)],
+                "output_tokens": out, "steady": steady}
+    path.write_text(json.dumps({
+        "burst": [r("b0", 40, 3, 0), r("b1", 150, 3, 0), r("b2", 9, 2, 5)],
+        "pressure": [r(f"s{i}", 20, 12, 0, True) for i in range(4)] + [r("p0", 200, 3, 0)],
+    }))
+
+
+class RunnerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.inputs = self.dir / "inputs.json"
+        tiny_inputs(self.inputs)
+        self.out = self.dir / "out.json"
+        self.loads = 0
+
+        def fake_load(*_):
+            self.loads += 1
+            return context(FakeCausalLM(), 8)
+        self.patches = [mock.patch.object(rp, "load_context", fake_load),
+                        mock.patch.object(rp, "environment", lambda *a: dict(ENV))]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def run_main(self, *extra):
+        argv = ["--device", "cpu", "--trials", "2", "--inputs", str(self.inputs),
+                "--out", str(self.out), "--reference-cache", str(self.dir / "ref.json"), *extra]
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = rp.main(argv)
+        return code, err.getvalue()
+
+
+class TestValidation(RunnerTest):
+    def test_bad_variant_rejected_before_model_load(self):
+        code, err = self.run_main("--variants", "batched_prefill,chunk128,bogus")
+        self.assertEqual(code, 2)
+        self.assertIn("chunk128", err)
+        self.assertEqual(self.loads, 0)
+        self.assertFalse(self.out.exists())
+
+    def test_other_bad_arguments(self):
+        for extra in (["--variants", "chunk64,chunk64"], ["--workloads", "burst,other"],
+                      ["--trials", "0"]):
+            code, _ = self.run_main(*extra)
+            self.assertEqual(code, 2, extra)
+        self.assertEqual(self.loads, 0)
+
+
+class TestIncrementalSave(RunnerTest):
+    def test_completed_trials_survive_a_failure(self):
+        real = rp.timed_trial
+        calls = {"n": 0}
+
+        def flaky(make, fixture, pressure, device):
+            calls["n"] += 1
+            if calls["n"] == 4:                       # chunk256's 2nd burst trial
+                raise RuntimeError("simulated CUDA OOM")
+            return real(make, fixture, pressure, device)
+        with mock.patch.object(rp, "timed_trial", flaky):
+            code, err = self.run_main("--variants", "chunk64,chunk256")
+        self.assertEqual(code, 1)
+        self.assertIn("simulated CUDA OOM", err)
+        data = json.loads(self.out.read_text())
+        burst = data["workloads"]["burst"]
+        self.assertEqual((burst["chunk64"]["status"], len(burst["chunk64"]["trials"])), ("complete", 2))
+        self.assertEqual((burst["chunk256"]["status"], len(burst["chunk256"]["trials"])), ("failed", 1))
+        self.assertIn("simulated CUDA OOM", burst["chunk256"]["error"])
+        # The run continued with the next workload.
+        self.assertEqual(data["workloads"]["pressure"]["chunk256"]["status"], "complete")
+        # Required raw trial fields and recorded configuration.
+        trial = burst["chunk64"]["trials"][0]
+        self.assertEqual(set(trial), {"peak_allocated_mib", "token_ids", "scheduled_arrival_ms", "commit_ms"})
+        self.assertEqual(burst["chunk256"]["config"]["prefill_chunk"], 256)
+        self.assertEqual(burst["chunk64"]["config"]["max_prefill_tokens"], 128)
+        self.assertEqual(data["config"]["reference_chunk"], 128)
+        self.assertEqual(burst["chunk64"]["summary_median"]["exact_fraction"], 1.0)
+        self.assertFalse(self.out.with_name(self.out.name + ".tmp").exists())
+
+    def test_saved_after_each_trial(self):
+        snapshots = []
+        real_replace = rp.os.replace
+
+        def spy(src, dst):
+            real_replace(src, dst)
+            snapshots.append(json.loads(Path(dst).read_text()))
+        with mock.patch.object(rp.os, "replace", spy):
+            code, _ = self.run_main("--variants", "batched_prefill", "--workloads", "burst")
+        self.assertEqual(code, 0)
+        counts = [len(s["workloads"].get("burst", {}).get("batched_prefill", {}).get("trials", []))
+                  for s in snapshots]
+        self.assertIn(1, counts)                      # a save happened between the two trials
+        self.assertEqual(counts[-1], 2)
+
+    def test_resume_keeps_completed_entries(self):
+        self.run_main("--variants", "batched_prefill,chunk64", "--workloads", "burst")
+        first = json.loads(self.out.read_text())["workloads"]["burst"]
+        calls = {"n": 0}
+        real = rp.timed_trial
+
+        def counting(*a):
+            calls["n"] += 1
+            return real(*a)
+        with mock.patch.object(rp, "timed_trial", counting):
+            code, _ = self.run_main("--variants", "batched_prefill,chunk64,chunk256",
+                                    "--workloads", "burst", "--resume")
+        self.assertEqual(code, 0)
+        self.assertEqual(calls["n"], 2)               # only chunk256 ran
+        again = json.loads(self.out.read_text())["workloads"]["burst"]
+        self.assertEqual(again["chunk64"], first["chunk64"])
+        self.assertEqual(len(again["chunk256"]["trials"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

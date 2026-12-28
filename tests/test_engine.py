@@ -17,7 +17,7 @@ from submission import make_engine  # noqa: E402
 from tests.fake_model import FakeCausalLM, TableLM, context  # noqa: E402
 from two_clocks import greedy_argmax  # noqa: E402
 
-VARIANTS = ("baseline", "batched_decode", "batched_prefill")
+VARIANTS = ("baseline", "batched_decode", "batched_prefill", "chunk64", "chunk256")
 
 
 def req(rid, prompt, n, t=0.0):
@@ -186,7 +186,7 @@ class TestBatchedDecode(unittest.TestCase):
         self.assertIn("pack_host_ms", c)
 
     def test_caches_stay_unpadded_and_lengths_track(self):
-        for variant in ("batched_decode", "batched_prefill"):
+        for variant in ("batched_decode", "batched_prefill", "chunk64", "chunk256"):
             self._check_unpadded(variant)
 
     def _check_unpadded(self, variant):
@@ -287,6 +287,70 @@ class TestBatchedPrefill(unittest.TestCase):
             run_steps(engine, {0: reqs[:4], 3: reqs[4:8], 6: reqs[8:]})
             forwards[variant] = engine.final_counters()["target_forwards"]
         self.assertLess(forwards["batched_prefill"], forwards["batched_decode"])
+
+
+class TestChunkSizeVariants(unittest.TestCase):
+    def test_configs_recorded(self):
+        expect = {"batched_prefill": (128, 2, 256), "chunk64": (64, 2, 128), "chunk256": (256, 2, 512),
+                  "baseline": (128, 1, 128), "batched_decode": (128, 1, 128)}
+        for variant, (chunk, reqs, budget) in expect.items():
+            d = make_engine(context(FakeCausalLM()), variant).describe()
+            self.assertEqual((d["prefill_chunk"], d["max_prefill_requests"], d["max_prefill_tokens"]),
+                             (chunk, reqs, budget), variant)
+        self.assertEqual(make_engine(context(FakeCausalLM()), "chunk64").describe()["decode"], "batched")
+
+    def test_unknown_variant_rejected(self):
+        from two_clocks.variants import validate_variants
+        validate_variants(["chunk64", "chunk256", "batched_prefill"])
+        with self.assertRaises(ValueError) as cm:
+            validate_variants(["chunk64", "chunk128", "nope"])
+        self.assertIn("chunk128", str(cm.exception))
+        self.assertIn("nope", str(cm.exception))
+
+    def test_chunk64_trace(self):
+        model = FakeCausalLM()
+        engine = make_engine(context(model), "chunk64")
+        a, b = req("A", [1] * 150, 2), req("B", [2] * 70, 2)
+        log = run_steps(engine, {0: [a, b]})
+        self.assertEqual(model.calls, [
+            ((1, 2), 64),                # step0: A[0:64] + B[0:64]   (128-token budget)
+            ((1, 2), 64),                # step1: A[64:128] + B[64:70] (final for B -> B0)
+            (2, 1), (1, 22),             # step2: B decode (B finishes); A[128:150] alone (final -> A0)
+            (1, 1),                      # step3: A decode (A finishes)
+        ])
+        self.assertEqual([[r for r, _ in s] for s in log], [[], ["B"], ["B", "A"], ["A"]])
+        k = engine.final_counters()
+        self.assertEqual((k["prefill_forwards"], k["prefill_chunks"], k["prefill_tokens"]), (3, 5, 220))
+        self.assertEqual(k["prefill_pad_tokens"], 64 - 6)
+
+    def test_chunk256_trace(self):
+        model = FakeCausalLM()
+        engine = make_engine(context(model), "chunk256")
+        a, b, c = req("A", [1] * 768, 1), req("B", [2] * 300, 3), req("C", [3] * 10, 2)
+        log = run_steps(engine, {0: [a, b, c]})
+        self.assertEqual(model.calls[:3], [
+            ((1, 2), 256),               # step0: A[0:256] + B[0:256]  (512-token budget)
+            ((1, 2), 256),               # step1: A[256:512] + B[256:300] (B final)
+            (2, 1),                      # step2: B decode, then A[512:768] (final) + C[0:10]
+        ])
+        self.assertEqual(model.calls[3], ((1, 3), 256))
+        k = engine.final_counters()
+        self.assertEqual(k["max_prefill_batch"], 2)
+        self.assertLessEqual(k["prefill_tokens"], 512 * k["prefill_forwards"])
+        truth = FakeCausalLM()
+        self.assertEqual(collect(log), {r["request_id"]: truth.generate_alone(r["prompt_ids"],
+                                                                            r["output_tokens"])
+                                        for r in (a, b, c)})
+
+    def test_budget_never_exceeded(self):
+        for variant, budget in (("chunk64", 128), ("chunk256", 512), ("batched_prefill", 256)):
+            model = FakeCausalLM()
+            run_steps(make_engine(context(model), variant), {0: mixed_workload(2)})
+            prefill_rows = [c for c in model.calls if c[1] > 1]
+            for firsts, t in prefill_rows:
+                rows = len(firsts) if isinstance(firsts, tuple) else 1
+                self.assertLessEqual(rows, 2, variant)
+                self.assertLessEqual(t, budget // 2, variant)   # per-request chunk cap
 
 
 if __name__ == "__main__":

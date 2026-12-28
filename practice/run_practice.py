@@ -3,6 +3,7 @@
 Development:  python -m practice.run_practice --trials 1 --variants baseline
 M1 check:     python -m practice.run_practice --trials 1 --variants baseline,batched_decode
 M2 check:     python -m practice.run_practice --trials 1 --variants baseline,batched_decode,batched_prefill
+M3 check:     python -m practice.run_practice --trials 1 --variants batched_prefill,chunk64,chunk256
 Final:        python -m practice.run_practice --trials 3
 
 Exactness is always measured against practice/reference.py, an implementation
@@ -13,6 +14,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -101,32 +103,66 @@ def main(argv=None) -> int:
                     help="compute reference outputs fresh and do not store them")
     ap.add_argument("--no-reference", action="store_true",
                     help="skip exactness entirely (exact_fraction is null; no fallback reference)")
+    ap.add_argument("--resume", action="store_true",
+                    help="keep completed (workload, variant) entries from an existing --out file "
+                         "with the same environment and trial count, and run only the rest")
     args = ap.parse_args(argv)
 
-    import torch
     from submission import make_engine
+    from two_clocks.variants import validate_variants
+
+    # ---- cheap validation before any model load or inference -------------
+    variants = [v.strip() for v in args.variants.split(",") if v.strip()]
+    workloads = [w.strip() for w in args.workloads.split(",") if w.strip()]
+    problems = []
+    try:
+        validate_variants(variants)
+    except ValueError as e:
+        problems.append(str(e))
+    if not variants or len(set(variants)) != len(variants):
+        problems.append(f"--variants must be non-empty and without duplicates: {variants}")
+    bad_wl = [w for w in workloads if w not in ("burst", "pressure")]
+    if not workloads or bad_wl or len(set(workloads)) != len(workloads):
+        problems.append(f"--workloads must be burst and/or pressure without duplicates: {workloads}")
+    if args.trials < 1:
+        problems.append("--trials must be >= 1")
+    if not args.inputs.is_file():
+        problems.append(f"{args.inputs} not found. Run: python benchmark/prepare_inputs.py --out {args.inputs}")
+    if problems:
+        for msg in problems:
+            print(f"error: {msg}", file=sys.stderr)
+        return 2
+    inputs = json.loads(args.inputs.read_text(encoding="utf-8"))
+    missing = [w for w in workloads if w not in inputs]
+    if missing:
+        print(f"error: workloads {missing} not in {args.inputs}", file=sys.stderr)
+        return 2
+
+    import torch
 
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         print("CUDA is not available: refusing to produce GPU timings. "
               "Use --device cpu only for functional debugging.", file=sys.stderr)
         return 2
-    if not args.inputs.is_file():
-        print(f"{args.inputs} not found. Run: python benchmark/prepare_inputs.py --out {args.inputs}",
-              file=sys.stderr)
-        return 2
 
-    inputs = json.loads(args.inputs.read_text(encoding="utf-8"))
     context = load_context(args.device, args.dtype, args.model_path)
     env = environment(args.device, args.dtype, args.model_path)
     if not env["official_environment"]:
         print(f"WARNING: not the official T4/FP16/pinned environment: {env}", file=sys.stderr)
 
-    variants = [v.strip() for v in args.variants.split(",") if v.strip()]
-    workloads = [w.strip() for w in args.workloads.split(",") if w.strip()]
     out = {"environment": env,
-           "config": {"trials": args.trials, "prefill_chunk": 128, "max_active": context.max_active,
-                      "device": args.device, "inputs": args.inputs.name},
+           "config": {"trials": args.trials, "prefill_chunk": 128, "reference_chunk": 128,
+                      "max_active": context.max_active, "device": args.device,
+                      "inputs": args.inputs.name},
            "workloads": {}}
+    previous = load_previous(args.out, env, args.trials) if args.resume else {}
+
+    def save() -> None:
+        """Atomic write; called only between timed replays."""
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = args.out.with_name(args.out.name + ".tmp")
+        tmp.write_text(json.dumps(out, indent=1) + "\n", encoding="utf-8")
+        os.replace(tmp, args.out)
 
     store = None
     if not args.no_reference:
@@ -136,6 +172,7 @@ def main(argv=None) -> int:
             print("reference cache metadata differs: recomputing reference outputs", file=sys.stderr)
         out["reference"] = {"meta": store.meta, "per_workload": {}}
 
+    failures = []
     for wl in workloads:
         fixture = inputs[wl]
         pressure = wl == "pressure"
@@ -149,39 +186,83 @@ def main(argv=None) -> int:
             out["reference"]["per_workload"][wl] = {
                 "token_ids": reference, "cache_hits": store.hits - hits,
                 "computed": store.misses - misses}
+        save()
         for variant in variants:
+            done = previous.get(wl, {}).get(variant)
+            if done is not None:
+                out["workloads"][wl][variant] = done
+                print(f"[{wl}/{variant}] kept {len(done['trials'])} completed trial(s) from {args.out}")
+                save()
+                continue
             make = lambda v=variant: make_engine(context, v)  # noqa: E731
-            replay(make(), WARMUP, pressure=False)            # warmup, untimed
-            trials, metrics, extras = [], [], []
-            for i in range(args.trials):
-                record, extra = timed_trial(make, fixture, pressure, args.device)
-                m = trial_metrics(record, extra["steady_ids"] if pressure else None)
-                m["exact_fraction"] = (exact_fraction(record["token_ids"], reference)
-                                       if reference is not None else None)
-                m.update({f"engine_{k}": v for k, v in extra["engine_counters"].items()})
-                trials.append(record)
-                metrics.append(m)
-                extras.append(extra)
-                print(f"[{wl}/{variant} trial {i + 1}/{args.trials}] "
-                      + ("exact=n/a " if m["exact_fraction"] is None
-                         else f"exact={m['exact_fraction']:.3f} ")
-                      + f"ttft_p95={m['ttft_p95_ms']:.1f}ms "
-                      + (f"worst_gap_p95={m['pressure_worst_gap_p95_ms']:.1f}ms " if pressure else "")
-                      + f"makespan={m['makespan_ms']:.1f}ms tok/s={m['output_tokens_per_s']:.1f} "
-                      + f"fwd={m['engine_target_forwards']} "
-                      f"dec_batch_avg={m['engine_decode_batch_size_avg']:.2f} "
-                      f"pre_batch_avg={m['engine_prefill_batch_size_avg']:.2f} "
-                      + (f"peak={m['peak_allocated_mib']:.0f}MiB" if m["peak_allocated_mib"] else ""),
-                      flush=True)
-            out["workloads"][wl][variant] = {
-                "trials": trials, "trial_metrics": metrics, "trial_info": extras,
-                "summary_median": median_summary(metrics), "exactness_reference": ref_kind}
+            entry = {"config": None, "status": "running", "trials": [], "trial_metrics": [],
+                     "trial_info": [], "summary_median": None, "exactness_reference": ref_kind}
+            out["workloads"][wl][variant] = entry
+            try:
+                warm = make()
+                entry["config"] = warm.describe()
+                replay(warm, WARMUP, pressure=False)          # warmup, untimed
+                del warm
+                for i in range(args.trials):
+                    record, extra = timed_trial(make, fixture, pressure, args.device)
+                    # Everything below runs after the replay's clock has stopped.
+                    m = trial_metrics(record, extra["steady_ids"] if pressure else None)
+                    m["exact_fraction"] = (exact_fraction(record["token_ids"], reference)
+                                           if reference is not None else None)
+                    m.update({f"engine_{k}": v for k, v in extra["engine_counters"].items()})
+                    entry["trials"].append(record)
+                    entry["trial_metrics"].append(m)
+                    entry["trial_info"].append(extra)
+                    entry["summary_median"] = median_summary(entry["trial_metrics"])
+                    save()
+                    print(f"[{wl}/{variant} trial {i + 1}/{args.trials}] "
+                          + ("exact=n/a " if m["exact_fraction"] is None
+                             else f"exact={m['exact_fraction']:.3f} ")
+                          + f"ttft_p95={m['ttft_p95_ms']:.1f}ms "
+                          + (f"worst_gap_p95={m['pressure_worst_gap_p95_ms']:.1f}ms " if pressure else "")
+                          + f"makespan={m['makespan_ms']:.1f}ms tok/s={m['output_tokens_per_s']:.1f} "
+                          + f"fwd={m['engine_target_forwards']} "
+                          f"dec_batch_avg={m['engine_decode_batch_size_avg']:.2f} "
+                          f"pre_batch_avg={m['engine_prefill_batch_size_avg']:.2f} "
+                          + (f"peak={m['peak_allocated_mib']:.0f}MiB" if m["peak_allocated_mib"] else ""),
+                          flush=True)
+                entry["status"] = "complete"
+            except Exception as e:  # keep completed trials; record the failure; go on
+                entry["status"] = "failed"
+                entry["error"] = f"{type(e).__name__}: {e}"
+                failures.append(f"{wl}/{variant}: {entry['error']}")
+                print(f"[{wl}/{variant}] FAILED after {len(entry['trials'])} trial(s): {entry['error']}",
+                      file=sys.stderr, flush=True)
+                if args.device.startswith("cuda"):
+                    torch.cuda.empty_cache()
+            save()
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(out, indent=1) + "\n", encoding="utf-8")
     print(f"wrote {args.out}")
+    if failures:
+        print("failed experiments:\n  " + "\n  ".join(failures), file=sys.stderr)
+        return 1
     return 0
 
+
+def load_previous(path: Path, env: dict, trials: int) -> dict:
+    """Completed entries from an earlier run of the same environment and trial count."""
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        print(f"--resume: {path} is not valid JSON; starting fresh", file=sys.stderr)
+        return {}
+    if data.get("environment") != env or data.get("config", {}).get("trials") != trials:
+        print(f"--resume: {path} has a different environment or trial count; starting fresh",
+              file=sys.stderr)
+        return {}
+    kept = {}
+    for wl, variants in data.get("workloads", {}).items():
+        for name, entry in variants.items():
+            if entry.get("status", "complete") == "complete" and len(entry.get("trials", [])) == trials:
+                kept.setdefault(wl, {})[name] = entry
+    return kept
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -22,12 +22,30 @@ def build_batched_decode(context: Any) -> Engine:
                                max_active=int(context.max_active))
 
 
-def build_batched_prefill(context: Any) -> Engine:
-    """M2: M1 batched decode plus up to two 128-token prefill chunks per forward."""
-    runner = TargetRunner(context.target, context.device)
-    scheduler = FifoBatchedPrefillScheduler(PREFILL_CHUNK, max_prefill_requests=2,
-                                            max_prefill_tokens=2 * PREFILL_CHUNK)
-    return BatchedPrefillEngine(runner, scheduler, max_active=int(context.max_active))
+def batched_prefill_builder(chunk: int, max_requests: int = 2,
+                            max_tokens: int | None = None) -> Callable[[Any], Engine]:
+    """M2 engine (M1 batched decode + batched prefill) with a given prefill shape.
+
+    Same scheduler, engine and runner code for every chunk size; only the
+    scheduler's limits change.
+    """
+    budget = max_requests * chunk if max_tokens is None else max_tokens
+
+    def build(context: Any) -> Engine:
+        runner = TargetRunner(context.target, context.device)
+        scheduler = FifoBatchedPrefillScheduler(chunk, max_prefill_requests=max_requests,
+                                                max_prefill_tokens=budget)
+        return BatchedPrefillEngine(runner, scheduler, max_active=int(context.max_active))
+    build.__doc__ = f"Batched prefill: {max_requests} x {chunk}-token chunks, {budget} tokens/step."
+    return build
+
+
+# M2: up to two 128-token chunks per prefill forward (the reference chunk size).
+build_batched_prefill = batched_prefill_builder(PREFILL_CHUNK, 2, 2 * PREFILL_CHUNK)
+# M3 fixed chunk-size experiments. Their chunk boundaries differ from the
+# reference's 128-token grid, so exactness against the oracle is measured, not assumed.
+build_chunk64 = batched_prefill_builder(64, 2, 128)
+build_chunk256 = batched_prefill_builder(256, 2, 512)
 
 
 # "optimized" and "ablation" still run the reference baseline. Point
@@ -37,6 +55,8 @@ VARIANTS: dict[str, Callable[[Any], Engine]] = {
     "baseline": build_baseline,
     "batched_decode": build_batched_decode,
     "batched_prefill": build_batched_prefill,
+    "chunk64": build_chunk64,
+    "chunk256": build_chunk256,
     "optimized": build_baseline,
     "ablation": build_baseline,
 }
@@ -48,3 +68,10 @@ def build_engine(context: Any, variant: str) -> Engine:
     except KeyError:
         raise ValueError(f"unknown variant {variant!r}; expected one of {sorted(VARIANTS)}") from None
     return builder(context)
+
+
+def validate_variants(names: list[str]) -> None:
+    """Raise ValueError listing every unknown name (cheap: builds nothing)."""
+    unknown = [n for n in names if n not in VARIANTS]
+    if unknown:
+        raise ValueError(f"unknown variant(s) {unknown}; expected one of {sorted(VARIANTS)}")

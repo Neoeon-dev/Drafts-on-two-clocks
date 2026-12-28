@@ -146,6 +146,10 @@ class TestTinyQwenBatchedPrefill(unittest.TestCase):
         [(256, 128), (128, 2)],    # both cached, ragged past and chunk
         [(0, 1), (384, 77)],       # one-token fresh chunk next to a long past
         [(130, 128), (7, 128)],    # non-aligned pasts, equal chunks (no input padding)
+        [(64, 64), (0, 64)],       # chunk64 shapes
+        [(192, 64), (64, 3)],      # chunk64, ragged
+        [(256, 256), (0, 200)],    # chunk256 shapes
+        [(512, 256), (256, 44)],   # chunk256 final chunks of 768- and 300-token prompts
     ]
 
     def test_ragged_prefill_matches_single(self):
@@ -191,6 +195,26 @@ class TestTinyQwenBatchedPrefill(unittest.TestCase):
         c = engine.final_counters()
         self.assertGreater(c["prefill_kv_pad_tokens"], 0)
         self.assertLess(c["prefill_forwards"], c["prefill_chunks"])
+
+    def test_chunk_variants_match_same_chunk_reference(self):
+        """chunk64/chunk256 against reference_generate run with their chunk size.
+
+        (The official oracle stays at 128; on the T4 these variants are compared
+        with it, and a different chunk grid may change FP16 rounding.)
+        """
+        model, rng = self.__class__._model(), random.Random(5)
+        ctx = SimpleNamespace(target=model, device="cpu", eos_id=0, max_active=8)
+        reqs = [{"request_id": f"q{i}", "arrival_ms": 0, "output_tokens": rng.randint(1, 8),
+                 "prompt_ids": [rng.randrange(256) for _ in range(n)]}
+                for i, n in enumerate([768, 300, 1, 64, 65, 257, 511, 130, 9, 640])]
+        for variant, chunk in (("chunk64", 64), ("chunk256", 256)):
+            ref = {r["request_id"]: reference_generate(model, r["prompt_ids"], r["output_tokens"],
+                                                       "cpu", chunk=chunk) for r in reqs}
+            engine = make_engine(ctx, variant)
+            self.assertEqual(run_engine(engine, {0: reqs[:3], 2: reqs[3:7], 9: reqs[7:]}), ref, variant)
+            c = engine.final_counters()
+            self.assertEqual(c["max_prefill_batch"], 2, variant)
+            self.assertEqual(engine.describe()["prefill_chunk"], chunk)
 
     def test_finished_rows_not_scattered(self):
         runner = TargetRunner(self.__class__._model(), "cpu")
