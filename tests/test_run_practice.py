@@ -296,6 +296,24 @@ class TestM5RunnerChanges(RunnerTest):
                   "dual_ttft_target_violations", "dual_itl_target_violations"):
             self.assertIn(k, counters)
 
+    def test_dual_clock_balanced_entry_and_counters(self):
+        code, _ = self.run_main("--variants", "batched_prefill,dual_clock_balanced")
+        self.assertEqual(code, 0)
+        data = json.loads(self.out.read_text())
+        entry = data["workloads"]["pressure"]["dual_clock_balanced"]
+        self.assertEqual(entry["status"], "complete")
+        self.assertEqual(entry["summary_median"]["exact_fraction"], 1.0)
+        self.assertEqual(set(entry["trials"][0]),
+                         {"peak_allocated_mib", "token_ids", "scheduled_arrival_ms", "commit_ms"})
+        self.assertEqual(entry["config"]["dual_clock_policy"], "balanced")
+        counters = entry["trial_info"][0]["engine_counters"]
+        self.assertEqual(counters["dual_prefill_deferrals"], 0)
+        for k in ("balanced_fit_decisions", "balanced_fallback_decisions", "balanced_fallback_over_budget",
+                  "balanced_overshoot_mean_ms", "balanced_prefill_batch_mean",
+                  "balanced_useful_tokens_per_prefill", "balanced_single_prefills",
+                  "balanced_batched_prefills", "dual_256_selected_while_decoding"):
+            self.assertIn(k, counters)
+
     def test_portable_reference_meta(self):
         meta = rp.portable_reference_meta(dict(ENV))
         lf = (ROOT / "practice" / "reference.py").read_bytes().replace(b"\r\n", b"\n")

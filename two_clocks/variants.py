@@ -4,6 +4,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any, Callable
 
+from .balanced import BalancedDualClockConfig, BalancedDualClockEngine, BalancedDualClockScheduler
 from .cost_model import CostConfig, CostEstimator
 from .dual_clock import DualClockConfig, DualClockEngine, DualClockScheduler
 from .adaptive import AdaptiveChunkEngine, AdaptiveChunkScheduler, DecodeAwareChunkPolicy
@@ -95,6 +96,22 @@ def dual_clock_builder(config: DualClockConfig | None = None,
 
 build_dual_clock = dual_clock_builder()
 VARIANTS["dual_clock"] = build_dual_clock
+
+
+def balanced_dual_clock_builder(config: BalancedDualClockConfig | None = None,
+                                cost: CostConfig | None = None) -> Callable[[Any], Engine]:
+    """M5.1 engine: M5 clocks and estimator (unchanged defaults), balanced prefill policy.
+    A new scheduler and estimator per engine."""
+    def build(context: Any) -> Engine:
+        runner = TargetRunner(context.target, context.device)
+        return BalancedDualClockEngine(runner, BalancedDualClockScheduler(config or BalancedDualClockConfig()),
+                                       max_active=int(context.max_active),
+                                       estimator=CostEstimator(cost or CostConfig()))
+    return build
+
+
+build_dual_clock_balanced = balanced_dual_clock_builder()
+VARIANTS["dual_clock_balanced"] = build_dual_clock_balanced
 
 
 def describe_variant(name: str, max_active: int = 8) -> dict:

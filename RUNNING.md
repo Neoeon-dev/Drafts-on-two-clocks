@@ -12,7 +12,8 @@
 | `two_clocks/adaptive.py` | M4: `ChunkPolicy`/`DecodeAwareChunkPolicy`, `AdaptiveChunkScheduler`, `AdaptiveChunkEngine` (counters only). |
 | `two_clocks/cost_model.py` | M5: `CostConfig`, `CostEstimator` (cold-start priors + EMA of observed op times). |
 | `two_clocks/dual_clock.py` | M5: `DualClockConfig`, `DualClockScheduler` (urgency + slack-aware prefill), `DualClockEngine` (clocks, counters). |
-| `two_clocks/variants.py` | Variant registry: `baseline`, `batched_decode`, `batched_prefill`, `chunk64`, `chunk256`, `adaptive_chunk`, `dual_clock`; `optimized`/`ablation` still alias the baseline. `describe_variant()` gives a configuration without a model. |
+| `two_clocks/balanced.py` | M5.1: `BalancedDualClockConfig`, `BalancedDualClockScheduler` (soft ITL target, M2 fallback, no deferral), `BalancedDualClockEngine` (extra counters). |
+| `two_clocks/variants.py` | Variant registry: `baseline`, `batched_decode`, `batched_prefill`, `chunk64`, `chunk256`, `adaptive_chunk`, `dual_clock`, `dual_clock_balanced`; `optimized`/`ablation` still alias the baseline. `describe_variant()` gives a configuration without a model. |
 | `practice/replay.py` | Timed replay of one trace (arrival release, pressure trigger, callback checks, 90 s deadline). |
 | `practice/metrics.py` | TTFT, inter-token latency, pressure worst gap, makespan, throughput, nearest-rank p95. |
 | `practice/reference.py` | Independent target-only reference (does not import the engine) + reusable on-disk store. |
@@ -407,3 +408,65 @@ python -m practice.run_practice --trials 1 --variants batched_prefill,dual_clock
 This is a single-trial screening run on the two public workloads. Final comparisons need fresh
 three-trial runs of every reported variant in the same GPU session (`--trials 3`, without `--resume`
 across sessions).
+
+## M5.1 · balanced dual-clock scheduling
+
+Variant `dual_clock_balanced`. This is a scheduler-policy revision of M5 and nothing else: the
+clocks, the cost estimator (priors, α = 0.25, buckets, timing boundaries, fresh per engine) and the
+M1/M2 execution paths are reused unchanged. `dual_clock` is untouched: the only change to
+`dual_clock.py` is a no-op `_record_decision` hook. Its decisions, counters and outputs on the fake
+model were checked to be identical before and after the change.
+
+**Why.** On the T4 Pressure workload, M5 chose 64 × 1 in 100 of 101 prefill steps, and target
+forwards rose from 77 to 227. The estimator's errors were small (3.2 ms decode, 4.2 ms prefill), so
+the policy was the bottleneck, not the estimator.
+
+### What changes from M5
+
+| | M5 `dual_clock` | M5.1 `dual_clock_balanced` |
+| --- | --- | --- |
+| ITL target | 100 ms | 140 ms (soft) |
+| Candidates | {64, 128, 256} × {1, 2} | {128, 256} × {1, 2} |
+| Tie order among fitting candidates | useful ↑, padded ↓, **smaller** batch, smaller chunk | useful ↑, padded ↓, **larger** batch, smaller chunk |
+| Nothing fits | defer once, then force 1 × 64 | M2 shape at once: up to 2 most urgent requests × 128 tokens, ≤ 256 useful tokens |
+| Deferral | ≤ 1 in a row | never |
+
+Unchanged from M5:
+
+- **Fit test:** est(prefill) + est(next decode, including requests whose prompt the candidate
+  completes) + 10 ms ≤ slack.
+- **Urgency order:** as in M5.
+- **No padding up to the chunk size:** a request with fewer tokens left takes only what remains.
+- **Idle steps:** with nothing decoding, every candidate fits, so the choice is work-conserving
+  (256 × 2).
+
+Every step with prefill work left makes prefill progress. A fallback runs through the same M2
+single/batched prefill code and is counted as exceeding the estimated budget.
+
+### Additional counters
+
+Everything from M5 is kept. In M5.1, `dual_prefill_deferrals` and `dual_forced_*` are always 0.
+
+| Counter | Meaning |
+| --- | --- |
+| `balanced_fit_decisions`, `balanced_idle_decisions` | A fitting candidate was chosen while streams decoded, or the engine was idle (nothing decoding). |
+| `balanced_fallback_decisions` | M2 fallbacks. |
+| `balanced_fallback_over_budget`, `balanced_overshoot_mean_ms` | Fallbacks whose predicted cost exceeded the slack, and the mean predicted overshoot. |
+| `balanced_prefill_batch_mean`, `balanced_useful_tokens_per_prefill` | Per prefill step. |
+| `balanced_single_prefills`, `balanced_batched_prefills` | Prefill steps with batch 1 versus batch 2. |
+| `dual_256_selected_while_decoding` | As in M5. |
+
+The trial JSON schema is unchanged. The new counters sit in `trial_info[i].engine_counters`, and
+`config.dual_clock_policy = "balanced"`. The trace is off by default
+(`BalancedDualClockConfig(trace=True)` turns it on).
+
+### Colab (T4), screening only
+
+```bash
+python benchmark/setup_t4.py
+python benchmark/prepare_inputs.py --out public-inputs.json
+# reuse the validated cache: upload the earlier T4 results/reference-cache.json first
+python -m practice.run_practice --trials 1 --variants batched_prefill,dual_clock_balanced --workloads burst,pressure --out results/m51-screen.json
+```
+
+This is one trial and no parameter sweep. Final comparisons use fresh three-trial runs.

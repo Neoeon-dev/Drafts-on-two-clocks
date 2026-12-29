@@ -353,5 +353,42 @@ class TestTinyQwenDualClock(unittest.TestCase):
                     torch.testing.assert_close(v, rv, atol=1e-4, rtol=1e-4, msg=f"{name} {rid}")
 
 
+@unittest.skipIf(Qwen2ForCausalLM is None, "transformers not installed")
+class TestTinyQwenBalancedDualClock(TestTinyQwenDualClock):
+    """Same exactness and cache checks for dual_clock_balanced (M5.1)."""
+
+    @staticmethod
+    def engines(model):
+        from tests.test_dual_clock import TableEstimator
+        from two_clocks.balanced import BalancedDualClockConfig, BalancedDualClockEngine, BalancedDualClockScheduler
+        from two_clocks.runner import TargetRunner as TR
+        yield "b-default", make_engine(SimpleNamespace(target=model, device="cpu", eos_id=0, max_active=8),
+                                       "dual_clock_balanced")
+        for name, table in (("b-128", {128: 50, 256: 120, 512: 200}),
+                            ("b-256", {128: 25, 256: 40, 512: 90}),
+                            ("b-fallback", {128: 200, 256: 300, 512: 500})):
+            tick = [0.0]
+
+            def clock(tick=tick):
+                tick[0] += 1.0
+                return tick[0]
+            yield name, BalancedDualClockEngine(TR(model, "cpu"), BalancedDualClockScheduler(BalancedDualClockConfig()),
+                                                max_active=8, clock=clock, estimator=TableEstimator(table))
+
+    def test_balanced_paths_exercised(self):
+        rng = random.Random(10)
+        reqs = [{"request_id": f"e{i}", "arrival_ms": 0, "output_tokens": rng.randint(2, 10),
+                 "prompt_ids": [rng.randrange(256) for _ in range(n)]}
+                for i, n in enumerate([9, 700, 333, 600])]
+        for name, engine in self.engines(self.model):
+            run_engine(engine, {0: reqs[:1], 2: reqs[1:]})
+            c = engine.final_counters()
+            self.assertEqual(c["dual_prefill_deferrals"], 0, name)
+            if name == "b-256":
+                self.assertGreater(c["dual_256_selected_while_decoding"], 0)
+            if name == "b-fallback":
+                self.assertGreater(c["balanced_fallback_over_budget"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

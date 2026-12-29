@@ -257,6 +257,7 @@ class DualClockEngine(BatchedPrefillEngine):
             _bump(self.selected_batch_hist, d.batch)
             for ch in d.chunks:
                 _bump(self.processed_chunk_hist, ch.end - ch.start)
+            self._record_decision(d)
             t = self.clock()
             if len(d.chunks) == 1:
                 self._prefill_single(d.chunks[0], emit)
@@ -273,6 +274,9 @@ class DualClockEngine(BatchedPrefillEngine):
                                "est_next_decode_ms": d.est_next_decode_ms,
                                "requests": [ch.request.seq for ch in d.chunks]})
         self.active = [r for r in self.active if r.phase is not Phase.FINISHED]
+
+    def _record_decision(self, d: PrefillDecision) -> None:
+        """Hook for subclasses' extra counters, called once per executed prefill decision."""
 
     # ---- reporting -------------------------------------------------------
     def final_counters(self) -> dict:
