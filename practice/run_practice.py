@@ -156,25 +156,34 @@ def main(argv=None) -> int:
                       "max_active": context.max_active, "device": args.device,
                       "inputs": args.inputs.name},
            "workloads": {}}
-    from two_clocks.variants import VARIANTS
+    from two_clocks.variants import VARIANTS, describe_variant
 
     # What a completed measurement depends on; --resume reuses an entry only if all match.
-    ref_meta = None if args.no_reference else reference_meta(env)
+    ref_meta = None if args.no_reference else portable_reference_meta(env)
     known_wl = [w for w in ("burst", "pressure") if w in inputs]
     fingerprints = {
         "engine_impl": source_fingerprint([ROOT / "submission.py", *sorted((ROOT / "two_clocks").glob("*.py"))]),
-        "driver_impl": source_fingerprint([ROOT / "practice" / "replay.py", ROOT / "practice" / "metrics.py"]),
+        "driver_impl": source_fingerprint([ROOT / "practice" / "replay.py", ROOT / "practice" / "metrics.py",
+                                           ROOT / "practice" / "run_practice.py"]),
         "warmup": json_fingerprint(WARMUP),
         "inputs": {w: json_fingerprint(inputs[w]) for w in known_wl},
     }
-    variant_configs = {name: make_engine(context, name).describe() for name in VARIANTS}
-    config_fps = {name: json_fingerprint(cfg) for name, cfg in variant_configs.items()}
+    config_fp_cache: dict[str, str] = {}
+
+    def config_fp(name: str) -> str | None:
+        """Fingerprint of a variant's configuration, built on a null CPU context
+        (no model, no GPU) and only for variants that are requested or resumed."""
+        if name not in VARIANTS:
+            return None
+        if name not in config_fp_cache:
+            config_fp_cache[name] = json_fingerprint(describe_variant(name, context.max_active))
+        return config_fp_cache[name]
     out["fingerprints"] = fingerprints
     previous = {}
     if args.resume:
         previous = load_previous(args.out, {"environment": env, "trials": args.trials,
                                             "fingerprints": fingerprints, "reference_meta": ref_meta,
-                                            "config_fps": config_fps})
+                                            "config_fp": config_fp})
     # Compatible completed entries go into the output before the first save, so
     # an early failure in this run cannot drop them from disk.
     out["workloads"] = {wl: dict(entries) for wl, entries in previous.items()}
@@ -188,8 +197,7 @@ def main(argv=None) -> int:
 
     store = None
     if not args.no_reference:
-        store = ReferenceStore(None if args.no_reference_cache else args.reference_cache,
-                               reference_meta(env))
+        store = ReferenceStore(None if args.no_reference_cache else args.reference_cache, ref_meta)
         if store.invalidated:
             print("reference cache metadata differs: recomputing reference outputs", file=sys.stderr)
         out["reference"] = {"meta": store.meta, "per_workload": {}}
@@ -217,7 +225,7 @@ def main(argv=None) -> int:
                 save()
                 continue
             make = lambda v=variant: make_engine(context, v)  # noqa: E731
-            entry = {"config": None, "config_fingerprint": config_fps[variant], "status": "running",
+            entry = {"config": None, "config_fingerprint": config_fp(variant), "status": "running",
                      "trials": [], "trial_metrics": [], "trial_info": [], "summary_median": None,
                      "exactness_reference": ref_kind}
             out["workloads"][wl][variant] = entry
@@ -265,6 +273,20 @@ def main(argv=None) -> int:
         print("failed experiments:\n  " + "\n  ".join(failures), file=sys.stderr)
         return 1
     return 0
+
+
+def portable_reference_meta(env: dict) -> dict:
+    """reference_meta(), with the reference source hashed with line endings normalised.
+
+    reference.py hashes its own raw bytes, so a Windows checkout (CRLF) got a
+    different hash from Colab/Linux and never reused a valid cache. The
+    normalised hash equals the raw hash of the committed (LF) file, so caches
+    made on Colab stay valid; any real content change still changes it.
+    """
+    meta = reference_meta(env)
+    src = (ROOT / "practice" / "reference.py").read_bytes().replace(b"\r\n", b"\n")
+    meta["reference_impl_sha256"] = hashlib.sha256(src).hexdigest()
+    return meta
 
 
 def json_fingerprint(obj) -> str:
@@ -321,7 +343,7 @@ def load_previous(path: Path, expected: dict) -> dict:
                 why = f"status {entry.get('status')!r}"
             elif len(entry.get("trials", [])) != expected["trials"]:
                 why = "incomplete trials"
-            elif entry.get("config_fingerprint") != expected["config_fps"].get(name):
+            elif entry.get("config_fingerprint") != expected["config_fp"](name):
                 why = "variant configuration changed or unknown"
             if why:
                 print(f"--resume: {wl}/{name}: {why}; will rerun if requested", file=sys.stderr)

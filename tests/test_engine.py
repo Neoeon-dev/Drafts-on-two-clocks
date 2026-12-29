@@ -17,7 +17,8 @@ from submission import make_engine  # noqa: E402
 from tests.fake_model import FakeCausalLM, TableLM, context  # noqa: E402
 from two_clocks import greedy_argmax  # noqa: E402
 
-VARIANTS = ("baseline", "batched_decode", "batched_prefill", "chunk64", "chunk256", "adaptive_chunk")
+VARIANTS = ("baseline", "batched_decode", "batched_prefill", "chunk64", "chunk256", "adaptive_chunk",
+            "dual_clock")
 
 
 def req(rid, prompt, n, t=0.0):
@@ -186,7 +187,8 @@ class TestBatchedDecode(unittest.TestCase):
         self.assertIn("pack_host_ms", c)
 
     def test_caches_stay_unpadded_and_lengths_track(self):
-        for variant in ("batched_decode", "batched_prefill", "chunk64", "chunk256", "adaptive_chunk"):
+        for variant in ("batched_decode", "batched_prefill", "chunk64", "chunk256", "adaptive_chunk",
+                        "dual_clock"):
             self._check_unpadded(variant)
 
     def _check_unpadded(self, variant):

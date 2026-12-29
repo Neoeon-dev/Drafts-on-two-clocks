@@ -246,5 +246,66 @@ class TestResumeCompatibility(RunnerTest):
         self.assertEqual(data["workloads"]["burst"]["adaptive_chunk"]["status"], "complete")
 
 
+class TestM5RunnerChanges(RunnerTest):
+    def test_driver_fingerprint_covers_run_practice(self):
+        self.run_main("--variants", "dual_clock", "--workloads", "burst")
+        fp1 = json.loads(self.out.read_text())["fingerprints"]["driver_impl"]
+        real = rp.source_fingerprint
+        seen = []
+
+        def spy(paths):
+            seen.append([p.name for p in paths])
+            return real(paths)
+        with mock.patch.object(rp, "source_fingerprint", spy):
+            self.run_main("--variants", "dual_clock", "--workloads", "burst")
+        self.assertIn(["replay.py", "metrics.py", "run_practice.py"], seen)
+        self.assertEqual(json.loads(self.out.read_text())["fingerprints"]["driver_impl"], fp1)
+
+    def test_only_requested_or_resumed_variants_are_described(self):
+        import two_clocks.variants as tv
+        described = []
+        real = tv.describe_variant
+
+        def spy(name, max_active=8):
+            described.append(name)
+            return real(name, max_active)
+        with mock.patch.object(tv, "describe_variant", spy):
+            self.run_main("--variants", "dual_clock,batched_prefill", "--workloads", "burst")
+        self.assertEqual(sorted(set(described)), ["batched_prefill", "dual_clock"])
+
+    def test_describe_variant_needs_no_model(self):
+        from two_clocks.variants import describe_variant
+        d = describe_variant("dual_clock")
+        self.assertEqual(d["engine"], "DualClockEngine")
+        self.assertEqual(self.loads, 0)
+
+    def test_dual_clock_entry_and_counters(self):
+        code, _ = self.run_main("--variants", "dual_clock")
+        self.assertEqual(code, 0)
+        data = json.loads(self.out.read_text())
+        entry = data["workloads"]["pressure"]["dual_clock"]
+        self.assertEqual(entry["status"], "complete")
+        self.assertEqual(entry["summary_median"]["exact_fraction"], 1.0)
+        self.assertEqual(set(entry["trials"][0]),
+                         {"peak_allocated_mib", "token_ids", "scheduled_arrival_ms", "commit_ms"})
+        counters = entry["trial_info"][0]["engine_counters"]
+        for k in ("dual_selected_chunk_hist", "dual_processed_chunk_hist", "dual_selected_batch_hist",
+                  "dual_decode_only_iterations", "dual_prefill_deferrals", "dual_forced_prefills",
+                  "dual_256_selected_while_decoding", "dual_slack_mean_ms", "dual_cost_decode_est_ms_mean",
+                  "dual_cost_decode_obs_ms_mean", "dual_cost_prefill_abs_err_ms_mean",
+                  "dual_ttft_target_violations", "dual_itl_target_violations"):
+            self.assertIn(k, counters)
+
+    def test_portable_reference_meta(self):
+        meta = rp.portable_reference_meta(dict(ENV))
+        lf = (ROOT / "practice" / "reference.py").read_bytes().replace(b"\r\n", b"\n")
+        import hashlib
+        self.assertEqual(meta["reference_impl_sha256"], hashlib.sha256(lf).hexdigest())
+        crlf_copy = self.dir / "crlf.py"
+        crlf_copy.write_bytes(lf.replace(b"\n", b"\r\n"))
+        self.assertEqual(hashlib.sha256(crlf_copy.read_bytes().replace(b"\r\n", b"\n")).hexdigest(),
+                         meta["reference_impl_sha256"])
+
+
 if __name__ == "__main__":
     unittest.main()

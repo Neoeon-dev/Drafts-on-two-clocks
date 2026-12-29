@@ -1,8 +1,11 @@
 """Variant registry. Each builder returns a fresh Engine with empty state."""
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, Callable
 
+from .cost_model import CostConfig, CostEstimator
+from .dual_clock import DualClockConfig, DualClockEngine, DualClockScheduler
 from .adaptive import AdaptiveChunkEngine, AdaptiveChunkScheduler, DecodeAwareChunkPolicy
 from .engine import BatchedDecodeEngine, BatchedPrefillEngine, Engine
 from .runner import TargetRunner
@@ -76,6 +79,29 @@ VARIANTS: dict[str, Callable[[Any], Engine]] = {
     "optimized": build_baseline,
     "ablation": build_baseline,
 }
+
+
+def dual_clock_builder(config: DualClockConfig | None = None,
+                       cost: CostConfig | None = None) -> Callable[[Any], Engine]:
+    """M5 engine. A new scheduler and estimator per engine, so nothing learned in one
+    trial carries into the next."""
+    def build(context: Any) -> Engine:
+        runner = TargetRunner(context.target, context.device)
+        return DualClockEngine(runner, DualClockScheduler(config or DualClockConfig()),
+                               max_active=int(context.max_active),
+                               estimator=CostEstimator(cost or CostConfig()))
+    return build
+
+
+build_dual_clock = dual_clock_builder()
+VARIANTS["dual_clock"] = build_dual_clock
+
+
+def describe_variant(name: str, max_active: int = 8) -> dict:
+    """A variant's configuration without a model or GPU: builds it on a null CPU context."""
+    validate_variants([name])
+    null = SimpleNamespace(target=None, device="cpu", eos_id=0, max_active=max_active)
+    return VARIANTS[name](null).describe()
 
 
 def build_engine(context: Any, variant: str) -> Engine:

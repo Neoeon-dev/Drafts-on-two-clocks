@@ -281,5 +281,77 @@ class TestTinyQwenAdaptiveChunk(unittest.TestCase):
                 torch.testing.assert_close(v, rv, atol=1e-4, rtol=1e-4, msg=rid)
 
 
+@unittest.skipIf(Qwen2ForCausalLM is None, "transformers not installed")
+class TestTinyQwenDualClock(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.model = tiny_model("sdpa")
+        cls.ctx = SimpleNamespace(target=cls.model, device="cpu", eos_id=0, max_active=8)
+
+    @staticmethod
+    def engines(model):
+        """dual_clock with the real clock/estimator, plus fixed-cost estimators that force
+        64-only, 128-capped and 256-while-decoding chunk choices."""
+        from tests.test_dual_clock import TableEstimator
+        from two_clocks.dual_clock import DualClockConfig, DualClockEngine, DualClockScheduler
+        from two_clocks.runner import TargetRunner as TR
+        yield "default", make_engine(SimpleNamespace(target=model, device="cpu", eos_id=0, max_active=8),
+                                     "dual_clock")
+        for name, table in (("64", {64: 40, 128: 75, 256: 120, 512: 200}),
+                            ("128", {64: 30, 128: 50, 256: 80, 512: 150}),
+                            ("256", {64: 15, 128: 25, 256: 40, 512: 90}),
+                            ("forced", {64: 80, 128: 120, 256: 200, 512: 400})):
+            tick = [0.0]
+
+            def clock(tick=tick):
+                tick[0] += 1.0
+                return tick[0]
+            yield name, DualClockEngine(TR(model, "cpu"), DualClockScheduler(DualClockConfig()),
+                                        max_active=8, clock=clock, estimator=TableEstimator(table))
+
+    def test_exact_vs_unchanged_128_reference_dynamic(self):
+        rng = random.Random(8)
+        reqs = [{"request_id": f"d{i}", "arrival_ms": 0, "output_tokens": rng.randint(1, 12),
+                 "prompt_ids": [rng.randrange(256) for _ in range(n)]}
+                for i, n in enumerate([768, 300, 1, 129, 640, 255, 512, 37, 700, 9, 64])]
+        ref = {r["request_id"]: reference_generate(self.model, r["prompt_ids"], r["output_tokens"], "cpu")
+               for r in reqs}                                      # default chunk = 128
+        for name, engine in self.engines(self.model):
+            got = run_engine(engine, {0: reqs[:2], 3: reqs[2:5], 8: reqs[5:]})
+            self.assertEqual(got, ref, name)
+            c = engine.final_counters()
+            self.assertEqual(c["prefill_tokens"], sum(len(r["prompt_ids"]) for r in reqs), name)
+            if name == "64":
+                self.assertIn("64", c["dual_processed_chunk_hist"])
+            if name == "256":
+                self.assertGreater(c["dual_256_selected_while_decoding"], 0)
+            if name == "forced":
+                self.assertGreater(c["dual_forced_prefills"], 0)
+
+    def test_caches_after_mixed_chunks_match_128_chunked(self):
+        rng = random.Random(9)
+        runner = TargetRunner(self.model, "cpu")
+        prompts = {"A": [rng.randrange(256) for _ in range(700)],
+                   "B": [rng.randrange(256) for _ in range(333)]}
+        for name, engine in self.engines(self.model):
+            reqs = [{"request_id": "S", "arrival_ms": 0, "prompt_ids": [3] * 9, "output_tokens": 30},
+                    {"request_id": "A", "arrival_ms": 0, "prompt_ids": prompts["A"], "output_tokens": 2},
+                    {"request_id": "B", "arrival_ms": 0, "prompt_ids": prompts["B"], "output_tokens": 2}]
+            captured = {}
+            schedule = {0: reqs[:1], 1: reqs[1:]}
+            for i in range(1000):
+                engine.step(schedule.get(i, []), lambda rid, t: None)
+                for r in engine.active:
+                    if r.request_id in prompts and r.phase.name == "DECODE" and r.request_id not in captured:
+                        captured[r.request_id] = [(k.clone(), v.clone()) for k, v in cache_layers(r.cache)]
+                if engine.idle and i > 1:
+                    break
+            for rid, prompt in prompts.items():
+                for (k, v), (rk, rv) in zip(captured[rid], cache_layers(prefix_cache(runner, prompt))):
+                    self.assertEqual(k.shape, rk.shape, (name, rid))
+                    torch.testing.assert_close(k, rk, atol=1e-4, rtol=1e-4, msg=f"{name} {rid}")
+                    torch.testing.assert_close(v, rv, atol=1e-4, rtol=1e-4, msg=f"{name} {rid}")
+
+
 if __name__ == "__main__":
     unittest.main()

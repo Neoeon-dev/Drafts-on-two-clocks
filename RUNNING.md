@@ -10,7 +10,9 @@
 | `two_clocks/scheduler.py` | `FifoChunkedScheduler` (reference: one 128-token prefill chunk per step) and `FifoBatchedPrefillScheduler` (M2: up to two). |
 | `two_clocks/engine.py` | `Engine` (baseline), `BatchedDecodeEngine` (M1: one decode forward per step), `BatchedPrefillEngine` (M2: plus batched prefill). |
 | `two_clocks/adaptive.py` | M4: `ChunkPolicy`/`DecodeAwareChunkPolicy`, `AdaptiveChunkScheduler`, `AdaptiveChunkEngine` (counters only). |
-| `two_clocks/variants.py` | Variant registry: `baseline`, `batched_decode`, `batched_prefill`, `chunk64`, `chunk256`, `adaptive_chunk`; `optimized`/`ablation` still alias the baseline. |
+| `two_clocks/cost_model.py` | M5: `CostConfig`, `CostEstimator` (cold-start priors + EMA of observed op times). |
+| `two_clocks/dual_clock.py` | M5: `DualClockConfig`, `DualClockScheduler` (urgency + slack-aware prefill), `DualClockEngine` (clocks, counters). |
+| `two_clocks/variants.py` | Variant registry: `baseline`, `batched_decode`, `batched_prefill`, `chunk64`, `chunk256`, `adaptive_chunk`, `dual_clock`; `optimized`/`ablation` still alias the baseline. `describe_variant()` gives a configuration without a model. |
 | `practice/replay.py` | Timed replay of one trace (arrival release, pressure trigger, callback checks, 90 s deadline). |
 | `practice/metrics.py` | TTFT, inter-token latency, pressure worst gap, makespan, throughput, nearest-rank p95. |
 | `practice/reference.py` | Independent target-only reference (does not import the engine) + reusable on-disk store. |
@@ -300,3 +302,108 @@ python -m practice.run_practice --trials 1 --variants batched_prefill,adaptive_c
 `results/reference-cache.json` is gitignored. To skip recomputing the reference on a fresh
 runtime, copy in the file from an earlier T4 run first. It is reused because its metadata
 (including the `reference.py` hash) is unchanged.
+
+## M5 · dual-clock scheduling
+
+Variant `dual_clock`. It reuses the M1/M2 execution paths (`_decode`, `_prefill_single`,
+`_prefill_batched`, `TargetRunner`) unchanged.
+
+### One step
+
+1. **Admit** FIFO, at most 8 active requests.
+2. **Decode** all decoding requests in one M1 batched forward. Each commit time is recorded right
+   after `emit` returns, and the decode's wall time is fed to the estimator.
+3. **Decide the prefill**, using the timestamps just refreshed:
+   - **Slack.** `slack = min over decoding requests of (ITL target - (now - last commit))`. It is
+     infinite when nothing is decoding, which includes the case where every stream finished in step 2.
+   - **Order.** Prefilling requests are sorted by `urgency = (now - arrival) / TTFT target`, with ties
+     broken by admission order. This is oldest first, so no request starves.
+   - **Candidates.** Chunk sizes `{64, 128, 256}` × batch sizes `{1, 2}`, applied to the most urgent
+     requests and using their real remaining prompt lengths.
+   - **Fit test.** `est(prefill) + est(next decode) + safety margin <= slack`. The next decode counts
+     the streams already decoding plus any request whose prompt this candidate completes.
+   - **Choice.** The fitting candidate with the most useful prompt tokens; ties go to fewer padded
+     tokens, then the smaller batch, then the smaller chunk. If several chunk caps give identical
+     chunks, the decision is labelled with the smallest cap. With nothing decoding, every candidate
+     fits, so the choice is work-conserving (256 × 2). A 256 chunk is also allowed while streams
+     decode, when the estimates permit.
+   - **Nothing fits.** Defer the prefill (a decode-only step) at most `max_consecutive_deferrals` (1)
+     times in a row. After that, or as soon as the most urgent prefill has passed its TTFT target,
+     force one 64-token chunk for that request. The forced step and its estimated ITL miss are counted.
+4. **Prefill** the chosen chunks through the M2 single or batched path. Its wall time is fed to the
+   estimator.
+
+### Clocks
+
+All times use an injectable monotonic millisecond clock (`time.perf_counter`).
+
+- **Arrival.** Each request's `arrival_ms` (a contract field, in ms from replay start) is mapped onto
+  the engine clock with `t0 = min over received requests of (receipt time - arrival_ms)`. A request is
+  never received before its release, so every mapped arrival is at or before its receipt. Time spent
+  waiting in the driver or in the admission queue therefore counts toward TTFT urgency; admission
+  never resets it.
+- **No extra information.** The engine uses no replay internals, request IDs, `steady` labels or
+  future arrivals.
+
+### Cost estimator (`cost_model.py`)
+
+- **Cold-start priors.** These are heuristics, not measurements: decode 30 ms, +5% per extra
+  request, +1 ms per 1k context tokens; prefill 30/50/85 ms at 64/128/256 padded tokens (piecewise
+  linear and extended beyond), +5 ms for a second request, +2 ms per 1k context tokens.
+- **Learning.** Each observed operation updates an EMA (α = 0.25) for its bucket and an EMA of
+  observed/prior for its kind. Buckets are decode `(batch, context // 1024)` and prefill
+  `(batch, ceil(padded / 64))`. An unseen bucket uses the prior scaled by that ratio.
+- **What is timed.** Every operation already ends at a host sync (argmax `.item()`/`.tolist()`), and
+  its span is measured with the monotonic clock. The span includes packing, the forward, the sync,
+  the emit callbacks and launching the scatter. The scatter's GPU work runs asynchronously, so it is
+  charged to the next operation; the EMA absorbs that consistently.
+- **Overhead and reset.** There are no extra syncs, no calibration runs, and a few `perf_counter`
+  calls per step. Each engine (each trial) builds a new scheduler and estimator, so nothing learned
+  in one trial carries into the next.
+
+### Configuration
+
+`DualClockConfig`: `ttft_target_ms=2000`, `itl_target_ms=100`, `safety_margin_ms=10`,
+`chunk_sizes=(64,128,256)`, `max_prefill_requests=2`, `max_consecutive_deferrals=1`,
+`force_chunk=64`, `force_on_ttft_overdue=True`, `trace=False`. The targets are experimental scheduler
+parameters, not scoring thresholds. Everything is recorded under `config.dual_clock` and
+`config.cost_model`. Set `trace=True` (through `variants.dual_clock_builder`) only for debugging; it
+stores one dict per step in `engine.trace`.
+
+### Counters
+
+Found in `trial_info[i].engine_counters`; the numeric ones also appear as `engine_*`.
+
+| Counter | Meaning |
+| --- | --- |
+| `dual_selected_chunk_hist`, `dual_processed_chunk_hist`, `dual_selected_batch_hist` | Chunk cap and batch size chosen per prefill step, and the actual chunk lengths. |
+| `dual_prefill_iterations`, `dual_prefill_iters_with_decode` | Prefill steps, and how many had streams decoding. |
+| `dual_decode_only_iterations` | Decode steps with no prefill, whether deferred or with nothing to prefill. |
+| `dual_prefill_deferrals`, `dual_forced_prefills`, `dual_forced_est_itl_violations` | Starvation control. |
+| `dual_256_selected_while_decoding` | 256-token caps chosen while streams were decoding. |
+| `dual_slack_mean_ms` | Mean decode slack at the prefill decisions made while streams were decoding. |
+| `dual_cost_{decode,prefill}_{est,obs,abs_err}_ms_mean`, `dual_cost_*_ratio`, `dual_cost_*_ops_observed` | Estimated versus observed operation cost. |
+| `dual_ttft_target_violations`, `dual_itl_target_violations` | Engine-clock misses of the internal targets. These are diagnostics; the official metrics still come from driver timestamps. |
+
+### Runner changes in M5
+
+- **Driver fingerprint.** `fingerprints.driver_impl` now also covers `practice/run_practice.py`.
+- **No extra engines.** Variant configurations are described on a null CPU context
+  (`describe_variant`), with no model and no GPU, and only for requested or resumed variants.
+- **Reference hash.** The reference metadata now hashes `practice/reference.py` with line endings
+  normalised. Windows (CRLF) checkouts previously got a different hash and never reused a valid cache.
+  The normalised hash equals the committed file's hash (`5073c123…`), so existing Colab caches stay
+  valid, and any real content change still invalidates them. `reference.py` itself is unchanged.
+
+### Colab (T4)
+
+```bash
+python benchmark/setup_t4.py
+python benchmark/prepare_inputs.py --out public-inputs.json
+# optional: upload an earlier T4 results/reference-cache.json to skip recomputing the reference
+python -m practice.run_practice --trials 1 --variants batched_prefill,dual_clock --out results/m5-screen.json
+```
+
+This is a single-trial screening run on the two public workloads. Final comparisons need fresh
+three-trial runs of every reported variant in the same GPU session (`--trials 3`, without `--resume`
+across sessions).
