@@ -532,25 +532,32 @@ C is the committed context: prompt plus emitted tokens.
   rows. The whole context is never recomputed per step.
 - **Completion.** Both caches are released when a request finishes.
 
-### Global output budget
+### Output budget: per request, not global
 
-The default is 8 tokens per step across all requests. This is stricter than the kit, which only
-limits each request to 8 commits per step.
+The adapter contract says: "Use at most eight commits per request per call to step."
+`practice/replay.py` checks exactly that, separately for each request. There is no limit across
+requests. M6's first version capped all requests together at 8; that cap is now off by default.
 
-1. Reserve 1 token per decoding request and 1 per planned final prefill chunk (its first token).
-2. `extra = 8 − reserved`. For example, 4 decoding requests and 2 final prefills leave 2 extra.
-3. Hand out the extra tokens one at a time, round robin over eligible requests in admission
-   order. Each step starts after the request that received the last extra token in the previous
-   step, so no request is favoured.
-4. A request with allowance `m = 1 + e` proposes `k = e ≤ min(K = 3, remaining − 1)` tokens, so the
-   correction or bonus token always fits in `m`.
-5. Ordinary M1 batched decode runs when there is no extra capacity (for example 8 requests
-   decoding), when no request is eligible (remaining = 1), or when speculation is disabled. In a
-   speculative step, requests with `k = 0` are ordinary length-1 rows in the same verification
-   forward.
+- **Default (`speculative_decode`).** Every eligible decoding request proposes
+  `k = min(K, remaining − 1, 8 − 1)` draft tokens, so its correction or bonus token always fits in
+  both its output budget and the per-request limit.
+  - With K = 3, a request commits at most 4 tokens per step.
+  - All 8 decoding requests can speculate in one batched verification forward, so a step can
+    commit 32 tokens (8 × 4).
+  - Final prefill chunks emit first tokens for *other* requests and take nothing from anyone's
+    speculation.
+  - `SpecConfig` rejects K > 7.
+- **Fallback.** A request with one token left is an ordinary length-1 row in the same verification
+  forward. If no request is eligible, or speculation is disabled, the step uses ordinary M1 batched
+  decode (`spec_fallback_ineligible`).
+- **Optional experimental global mode (off; no variant registered).** `SpecConfig(global_emit_budget=N)`
+  restores the earlier behaviour:
+  1. Reserve 1 token per decoding request and 1 per planned final prefill chunk.
+  2. Hand out the remaining `N − reserved` one at a time, round robin from a rotating start
+     (`k` = tokens received).
+  3. With no extra capacity, run an ordinary decode step (`spec_fallback_budget`).
 
-Reserved tokens are never held back. With the default budget and at most 8 active requests, the
-cap is hard.
+  `config.allocator` records which mode ran (`per_request` or `token_round_robin`).
 
 ### Device work and syncs per speculative step
 

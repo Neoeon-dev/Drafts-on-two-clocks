@@ -30,7 +30,7 @@ from two_clocks.request import Phase, RequestState  # noqa: E402
 from two_clocks.scheduler import FifoBatchedPrefillScheduler  # noqa: E402
 from two_clocks.spec_runner import SpecRunner  # noqa: E402
 from two_clocks.speculative import (RoundRobinAllocator, SpecConfig, SpeculativeEngine,  # noqa: E402
-                                    accepted_prefix, extra_capacity)
+                                    accepted_prefix, extra_capacity, proposal_cap)
 
 
 class ScriptedDraft(FakeCausalLM):
@@ -224,16 +224,17 @@ class TestBatching(unittest.TestCase):
             self.assertEqual(collect(log), truth(reqs))
             self.assertGreater(e.final_counters()["spec_verify_forwards"], 0)
             for step in log:
-                self.assertLessEqual(len(step), 8)                  # never more than 8 per step
+                self.assertLessEqual(len(step), 8)                  # global mode: never more than 8 per step
                 names = [r for r, _ in step]
                 if len(step) > budget:
                     # Only reserved tokens (one per request) can exceed a budget below 8:
                     # speculation never adds tokens beyond the budget.
                     self.assertEqual(len(names), len(set(names)))
 
-    def test_14_first_token_reservation(self):
+    def test_14_global_mode_first_token_reservation(self):
+        # Optional global-budget mode (off by default) still reserves first tokens.
         self.assertEqual(extra_capacity(8, 4, 2), 2)
-        e = spec_engine()
+        e = spec_engine(config=SpecConfig(global_emit_budget=8))
         seen = []
         real = e.allocator.allocate
         e.allocator.allocate = lambda elig, extra: (seen.append((len(elig), extra)), real(elig, extra))[1]
@@ -244,8 +245,8 @@ class TestBatching(unittest.TestCase):
         self.assertLessEqual(len(log[3]), 8)
         self.assertEqual(collect(log), truth(reqs))
 
-    def test_15_eight_decoding_requests_leave_no_extra_capacity(self):
-        e = spec_engine()
+    def test_15_global_mode_eight_decoding_requests_leave_no_extra_capacity(self):
+        e = spec_engine(config=SpecConfig(global_emit_budget=8))
         reqs = [req(f"r{i}", [i + 1] * (3 + i), 12) for i in range(8)]
         log = run_steps(e, {0: reqs}, on_step=CacheChecker(self))
         self.assertEqual(collect(log), truth(reqs))
@@ -272,6 +273,93 @@ class TestBatching(unittest.TestCase):
         m = FakeCausalLM()
         for r in fixture:
             self.assertEqual(res["token_ids"][r["request_id"]], m.generate_alone(r["prompt_ids"], r["output_tokens"]))
+
+
+def per_request_counts(step):
+    counts = {}
+    for rid, _ in step:
+        counts[rid] = counts.get(rid, 0) + 1
+    return counts
+
+
+class TestPerRequestBudget(unittest.TestCase):
+    """Default mode: only the judge's limit of 8 commits per request per step applies."""
+
+    def test_default_has_no_global_budget(self):
+        self.assertIsNone(SpecConfig().global_emit_budget)
+        self.assertEqual(SpecConfig().max_draft_len, 3)
+        self.assertEqual(proposal_cap(3, 20), 3)
+        self.assertEqual(proposal_cap(3, 3), 2)
+        self.assertEqual(proposal_cap(3, 1), 0)
+        self.assertEqual(proposal_cap(7, 64), 7)
+        self.assertEqual(proposal_cap(50, 64), 7)          # 7 proposals + 1 target token = 8
+
+    def test_eight_decoding_requests_all_speculate_32_tokens_in_one_step(self):
+        e = spec_engine()                                  # perfect draft
+        reqs = [req(f"r{i}", [i + 1] * (3 + i), 20) for i in range(8)]
+        log = run_steps(e, {0: reqs}, on_step=CacheChecker(self))
+        self.assertEqual(collect(log), truth(reqs))
+        self.assertEqual(e.spec_batch_hist.get("8", 0) > 0, True)     # all 8 in one verification
+        full = [s for s in log if len(s) == 32]
+        self.assertTrue(full, [len(s) for s in log])                  # 8 requests x (3 + bonus)
+        for step in full:
+            self.assertEqual(set(per_request_counts(step).values()), {4})
+        self.assertEqual(e.final_counters()["spec_fallback_budget"], 0)
+
+    def test_per_request_limit_for_every_supported_k(self):
+        for k in range(1, 8):
+            e = spec_engine(config=SpecConfig(max_draft_len=k))
+            reqs = mixed_workload(4 + k)
+            log = run_steps(e, {0: reqs[:8], 3: reqs[8:]}, on_step=CacheChecker(self))
+            self.assertEqual(collect(log), truth(reqs), k)
+            peak = max(max(per_request_counts(s).values()) for s in log if s)
+            self.assertLessEqual(peak, min(8, k + 1), k)
+            self.assertEqual(peak, k + 1, k)                  # perfect draft reaches the cap
+
+    def test_final_prefills_do_not_reduce_speculation(self):
+        e = spec_engine()
+        reqs = [req(f"s{i}", [i + 1] * 5, 30) for i in range(4)] + [req("n0", [9] * 5, 5), req("n1", [8] * 6, 5)]
+        log = run_steps(e, {0: reqs[:4], 3: reqs[4:]}, on_step=CacheChecker(self))
+        counts = per_request_counts(log[3])
+        self.assertEqual((counts["n0"], counts["n1"]), (1, 1))            # first tokens
+        self.assertEqual([counts[f"s{i}"] for i in range(4)], [4, 4, 4, 4])  # full K for every decoder
+        self.assertEqual(collect(log), truth(reqs))
+
+    def test_short_output_budgets(self):
+        e = spec_engine()
+        reqs = [req("one", [1] * 4, 1), req("two", [2] * 4, 2), req("three", [3] * 4, 3),
+                req("four", [6] * 4, 4), req("five", [4] * 4, 5), req("long", [5] * 4, 30)]
+        log = run_steps(e, {0: reqs}, on_step=CacheChecker(self))
+        self.assertEqual(collect(log), truth(reqs))
+        for step in log:
+            for rid, n in per_request_counts(step).items():
+                self.assertLessEqual(n, 4)
+        c = e.final_counters()
+        # remaining = 1: an ordinary row inside a verification, or an ordinary decode step
+        self.assertGreater(c["spec_verify_ordinary_rows"] + c["spec_ordinary_decode_steps"], 0)
+        self.assertIn("1", e.proposal_hist)                               # "three": 2 left -> k = 1
+        self.assertIn("2", e.proposal_hist)                               # "four": 3 left -> k = 2
+
+    def test_rejection_and_rollback_with_eight_speculating_rows(self):
+        e = spec_engine(draft=ScriptedDraft(lambda n: n % 3 == 0))
+        reqs = [req(f"r{i}", [i + 2] * (5 + 13 * i), 24) for i in range(8)]
+        log = run_steps(e, {0: reqs}, on_step=CacheChecker(self))
+        self.assertEqual(collect(log), truth(reqs))
+        c = e.final_counters()
+        self.assertGreater(c["spec_rejected"], 0)
+        self.assertGreater(c["spec_accepted"], 0)
+        self.assertIn("8", e.spec_batch_hist)
+        for step in log:
+            self.assertTrue(all(n <= 4 for n in per_request_counts(step).values()))
+
+    def test_replay_contract_with_32_token_steps(self):
+        clock = FakeClock()
+        e = spec_engine(target=FakeCausalLM(clock=clock, ms_per_token=0.05),
+                        draft=ScriptedDraft(clock=clock, ms_per_token=0.01))
+        fixture = [{"request_id": f"p{i}", "arrival_ms": 0, "prompt_ids": [i + 1] * (4 + i),
+                    "output_tokens": 40} for i in range(8)]
+        res = replay(e, fixture, pressure=False, clock=clock, sleep=clock.sleep)   # per-request check
+        self.assertEqual(res["token_ids"], truth(fixture))
 
 
 class TestAllocator(unittest.TestCase):

@@ -11,13 +11,19 @@ Token and KV invariants (C = prompt + emitted, the committed context):
     The draft only ever contains committed tokens. A request whose draft is
     behind (ordinary decodes, first speculation) catches up from C.
 
-Global output budget per step (default 8, all requests together):
-  reserve 1 token per decoding request and 1 per planned final prefill chunk
-  (its first token); the rest is extra capacity. Extra tokens go to eligible
-  decoding requests one at a time, round robin from a rotating start. A
-  request with allowance m = 1 + e proposes k = e <= min(K, remaining - 1)
-  draft tokens, so the target's correction or bonus token always fits in m.
-  No extra capacity, or no eligible request: ordinary M1 batched decode.
+Output budget (default): the judge limits each request to 8 commits per step;
+  there is no limit across requests. Every eligible decoding request proposes
+  k = min(K, remaining - 1, 7) draft tokens, so its correction or bonus token
+  always fits: with K = 3 a request commits at most 4 tokens per step, and 8
+  decoding requests may commit 32 tokens in one step. Final prefill chunks
+  emit first tokens for other requests and take nothing from this.
+  Requests with remaining = 1 are ordinary length-1 rows; if no request is
+  eligible (or speculation is disabled) the step uses ordinary M1 batched decode.
+
+Optional experimental global mode (SpecConfig.global_emit_budget = N; off by
+  default): reserve 1 token per decoding request and per planned final prefill
+  chunk, and hand the remaining N - reserved tokens to eligible requests one at
+  a time, round robin from a rotating start (k = allocated extra tokens).
 
 One speculative decode step:
   1. Draft preparation: a request whose draft lags by more than
@@ -54,17 +60,21 @@ MAX_COMMITS_PER_REQUEST_STEP = 8   # judge contract (per request, per step)
 @dataclass(frozen=True)
 class SpecConfig:
     max_draft_len: int = 3            # K
-    # Tokens emitted per step across all requests. Reserved tokens (one per decoding request and
-    # per first token) are always emitted; speculation only uses what is left. With the default
-    # 8 and at most 8 active requests the reservation never exceeds it, so 8 is a hard cap.
-    global_emit_budget: int = 8
+    # None (default): only the judge's per-request limit applies; every eligible decoding request
+    # speculates with k = min(K, remaining - 1, 7). An integer turns on the optional experimental
+    # global mode: at most that many tokens per step across all requests. Reserved tokens (one per
+    # decoding request and per first token) are always emitted; round-robin speculation only uses
+    # what is left.
+    global_emit_budget: int | None = None
     enabled: bool = True
     max_inline_catchup: int = 4       # lag handled inside the first proposal forward
     catchup_chunk: int = 256          # draft catch-up tokens per row per forward
 
     def __post_init__(self):
-        if self.max_draft_len < 1 or self.global_emit_budget < 1:
-            raise ValueError("max_draft_len and global_emit_budget must be positive")
+        if self.max_draft_len < 1:
+            raise ValueError("max_draft_len must be positive")
+        if self.global_emit_budget is not None and self.global_emit_budget < 1:
+            raise ValueError("global_emit_budget must be positive or None")
         if self.max_inline_catchup < 1 or self.catchup_chunk < 1:
             raise ValueError("catch-up limits must be positive")
         if self.max_draft_len + 1 > MAX_COMMITS_PER_REQUEST_STEP:
@@ -78,8 +88,14 @@ class DraftState:
 
 
 def extra_capacity(budget: int, decoding: int, final_prefills: int) -> int:
-    """Output tokens left after reserving one per decoding request and per first token."""
+    """Global mode only: output tokens left after reserving one per decoding request and per first token."""
     return budget - decoding - final_prefills
+
+
+def proposal_cap(max_draft_len: int, remaining: int) -> int:
+    """Draft tokens a request may propose this step: its correction/bonus token must still fit
+    in both its output budget and the judge's limit of 8 commits per request per step."""
+    return max(0, min(max_draft_len, remaining - 1, MAX_COMMITS_PER_REQUEST_STEP - 1))
 
 
 def accepted_prefix(proposals: list[int], preds: list[int]) -> int:
@@ -153,13 +169,16 @@ class SpeculativeEngine(BatchedPrefillEngine):
 
     def _decode(self, reqs: list[RequestState], emit: Emit) -> None:
         cfg = self.config
-        finals = sum(1 for ch in (self._plan.prefills if self._plan else []) if ch.is_final)
-        extra = extra_capacity(cfg.global_emit_budget, len(reqs), finals)
         eligible = []
         if cfg.enabled and self.draft_runner is not None:
-            eligible = [(r, min(cfg.max_draft_len, r.remaining - 1)) for r in reqs]
+            eligible = [(r, proposal_cap(cfg.max_draft_len, r.remaining)) for r in reqs]
             eligible = [(r, c) for r, c in eligible if c > 0]
-        alloc = self.allocator.allocate(eligible, extra) if eligible else {}
+        if cfg.global_emit_budget is None:              # default: per-request limit only
+            alloc = {r.seq: c for r, c in eligible}
+        else:                                           # optional experimental global budget
+            finals = sum(1 for ch in (self._plan.prefills if self._plan else []) if ch.is_final)
+            extra = extra_capacity(cfg.global_emit_budget, len(reqs), finals)
+            alloc = self.allocator.allocate(eligible, extra) if eligible else {}
         if not alloc:
             self.counters["spec_ordinary_decode_steps"] += 1
             self.counters["spec_fallback_budget" if eligible else "spec_fallback_ineligible"] += 1
@@ -283,7 +302,8 @@ class SpeculativeEngine(BatchedPrefillEngine):
 
     def describe(self) -> dict:
         d = super().describe()
-        d.update({"speculation": asdict(self.config), "allocator": "token_round_robin",
+        d.update({"speculation": asdict(self.config),
+                  "allocator": "per_request" if self.config.global_emit_budget is None else "token_round_robin",
                   "draft": static_identity()})
         if self.draft is not None:
             d["draft_loaded"] = dict(self.draft.identity)
