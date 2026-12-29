@@ -4,6 +4,7 @@ Development:  python -m practice.run_practice --trials 1 --variants baseline
 M1 check:     python -m practice.run_practice --trials 1 --variants baseline,batched_decode
 M2 check:     python -m practice.run_practice --trials 1 --variants baseline,batched_decode,batched_prefill
 M3 check:     python -m practice.run_practice --trials 1 --variants batched_prefill,chunk64,chunk256
+M6 check:     python -m practice.run_practice --trials 1 --variants batched_prefill,speculative_decode
 Final:        python -m practice.run_practice --trials 3
 
 Exactness is always measured against practice/reference.py, an implementation
@@ -203,6 +204,9 @@ def main(argv=None) -> int:
         out["reference"] = {"meta": store.meta, "per_workload": {}}
 
     failures = []
+    from two_clocks import draft as draft_models
+    from two_clocks.variants import uses_draft
+    run_order = [(wl, v) for wl in workloads for v in variants]
     for wl in workloads:
         fixture = inputs[wl]
         pressure = wl == "pressure"
@@ -267,6 +271,14 @@ def main(argv=None) -> int:
                 if args.device.startswith("cuda"):
                     torch.cuda.empty_cache()
             save()
+            # A cached draft model stays resident only while the next variant needs it, so a
+            # variant without speculation never has the draft's weights in its peak memory.
+            nxt = run_order.index((wl, variant)) + 1
+            if nxt >= len(run_order) or not uses_draft(run_order[nxt][1]):
+                draft_models.release_cached()
+                gc.collect()
+                if args.device.startswith("cuda"):
+                    torch.cuda.empty_cache()
 
     print(f"wrote {args.out}")
     if failures:

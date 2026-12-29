@@ -13,7 +13,10 @@
 | `two_clocks/cost_model.py` | M5: `CostConfig`, `CostEstimator` (cold-start priors + EMA of observed op times). |
 | `two_clocks/dual_clock.py` | M5: `DualClockConfig`, `DualClockScheduler` (urgency + slack-aware prefill), `DualClockEngine` (clocks, counters). |
 | `two_clocks/balanced.py` | M5.1: `BalancedDualClockConfig`, `BalancedDualClockScheduler` (soft ITL target, M2 fallback, no deferral), `BalancedDualClockEngine` (extra counters). |
-| `two_clocks/variants.py` | Variant registry: `baseline`, `batched_decode`, `batched_prefill`, `chunk64`, `chunk256`, `adaptive_chunk`, `dual_clock`, `dual_clock_balanced`; `optimized`/`ablation` still alias the baseline. `describe_variant()` gives a configuration without a model. |
+| `two_clocks/draft.py` | M6: pinned draft identity, process-wide draft loading, target/draft tokenizer compatibility check. |
+| `two_clocks/spec_runner.py` | M6: `SpecRunner` (TargetRunner + batched draft proposals, multi-position target verification, accepted-column scatter). |
+| `two_clocks/speculative.py` | M6: `SpecConfig`, `RoundRobinAllocator`, `SpeculativeEngine` (M2 schedule + exact greedy speculation). |
+| `two_clocks/variants.py` | Variant registry: `baseline`, `batched_decode`, `batched_prefill`, `chunk64`, `chunk256`, `adaptive_chunk`, `dual_clock`, `dual_clock_balanced`, `speculative_decode`; `optimized`/`ablation` still alias the baseline. `describe_variant()` gives a configuration without a model. |
 | `practice/replay.py` | Timed replay of one trace (arrival release, pressure trigger, callback checks, 90 s deadline). |
 | `practice/metrics.py` | TTFT, inter-token latency, pressure worst gap, makespan, throughput, nearest-rank p95. |
 | `practice/reference.py` | Independent target-only reference (does not import the engine) + reusable on-disk store. |
@@ -470,3 +473,120 @@ python -m practice.run_practice --trials 1 --variants batched_prefill,dual_clock
 ```
 
 This is one trial and no parameter sweep. Final comparisons use fresh three-trial runs.
+
+## M6 · exact greedy speculative decoding
+
+Variant `speculative_decode`. It keeps the M2 schedule unchanged: FIFO admission up to 8, every
+decoding request in one target forward, then up to two 128-token prefill chunks (≤ 256 tokens). Only
+the decode phase speculates. It is not combined with M5/M5.1, and `optimized`/`ablation` are
+untouched. Every earlier variant's configuration, model calls, counters and tokens on the fake model
+were checked to be byte-identical before and after M6.
+
+### Draft model
+
+- **Identity.** `Qwen/Qwen2.5-0.5B` at revision `060db6499f32faf8b98477b0a26969ef7d8b9987`.
+- **Who loads it.** The judge Context has no draft attribute, and the code never assumes one, so
+  `two_clocks/draft.py` loads it the first time a speculative engine is built. The judge and the
+  practice driver build that engine for warmup, before any timed replay.
+- **How it is loaded.** The same `Qwen2ForCausalLM` class with `sdpa` attention, the target's dtype
+  (FP16 on the T4) and the target's device; eval mode, no gradients.
+- **Reuse.** It is cached for the life of the process, because the adapter contract allows
+  immutable weights to persist. Every engine still starts with empty draft and target caches and
+  zero counters. The practice runner drops the cached draft before running a variant without
+  speculation, so the draft's weights never appear in that variant's peak memory.
+- **Vocabulary check.** The target and draft tokenizers, each at its pinned revision, must map every
+  token string to the same ID and agree on special IDs. Both embedding tables must cover every ID.
+  Equal sizes alone are not accepted; a mismatch raises `VocabMismatch`. On the pinned checkpoints
+  this check runs on Colab; it has not run locally.
+- **Never loaded by** any other variant, or by `describe_variant` (resume fingerprints).
+- **Metadata.** `config.draft` records the identity and revision, and the speculation config is
+  recorded too, so both enter the resume fingerprint. `config.draft_loaded` records the actual
+  dtype, device, parameter count and vocabulary-check summary.
+- **Local checkpoint.** `TWO_CLOCKS_DRAFT_PATH=/dir` loads a local checkpoint (debugging only). It
+  is recorded as `source`.
+- **Timed replay.** All request-specific draft work (catch-up prefill, proposals) happens inside
+  `step`, so it is inside the timed replay.
+
+### Token and KV invariants
+
+C is the committed context: prompt plus emitted tokens.
+
+- **Target cache.** Holds `C[:-1]`. The last emitted token `x` is consumed by the next target
+  forward at position `kv_len = len(C) - 1`. This is the same invariant as M0–M2.
+- **Draft cache.** Holds `C[:d]`, with `d ≤ len(C) - 1` tracked per request. It only ever contains
+  committed tokens.
+- **Verification.** The input is `[x, y1 … yk]` at positions `kv_len … kv_len + k`. The target's
+  argmax at `x` predicts `y1`, at `y_i` predicts `y_{i+1}`, and at `y_k` gives the bonus token. Let
+  `a` be the longest accepted prefix. The step commits `y1 … ya` and then the target's own token at
+  position `a`: the correction at the first mismatch, or the bonus when all `k` match. That is
+  always `a + 1` tokens, and each one is a target argmax.
+- **Target rollback.** Only the columns for `x, y1 … ya` are copied out of the temporary batch
+  cache, so the target cache holds `C_new[:-1]`. Rejected columns are never copied; no cache is
+  ever cropped.
+- **Draft rollback.** The draft keeps its catch-up columns and `y1 … y_min(a, kmax−1)`. `y_k` is
+  never fed to the draft. After full acceptance the draft therefore lags by 2: it lacks `y_k` and
+  the bonus token, and the next proposal catches both up inline.
+- **Catch-up.** A request whose draft lags by more than 4 tokens is first caught up to `C[:-1]`.
+  This happens at first speculation, or after ordinary decodes while the request was not
+  speculating. Catch-up uses draft prefill forwards of at most 256 tokens per row, batched across
+  rows. The whole context is never recomputed per step.
+- **Completion.** Both caches are released when a request finishes.
+
+### Global output budget
+
+The default is 8 tokens per step across all requests. This is stricter than the kit, which only
+limits each request to 8 commits per step.
+
+1. Reserve 1 token per decoding request and 1 per planned final prefill chunk (its first token).
+2. `extra = 8 − reserved`. For example, 4 decoding requests and 2 final prefills leave 2 extra.
+3. Hand out the extra tokens one at a time, round robin over eligible requests in admission
+   order. Each step starts after the request that received the last extra token in the previous
+   step, so no request is favoured.
+4. A request with allowance `m = 1 + e` proposes `k = e ≤ min(K = 3, remaining − 1)` tokens, so the
+   correction or bonus token always fits in `m`.
+5. Ordinary M1 batched decode runs when there is no extra capacity (for example 8 requests
+   decoding), when no request is eligible (remaining = 1), or when speculation is disabled. In a
+   speculative step, requests with `k = 0` are ordinary length-1 rows in the same verification
+   forward.
+
+Reserved tokens are never held back. With the default budget and at most 8 active requests, the
+cap is hard.
+
+### Device work and syncs per speculative step
+
+- **Draft.** One forward over the catch-up tokens, then `kmax − 1` single-token forwards on one
+  temporary batch cache. Greedy tokens stay on the device.
+- **Target.** One verification forward. Argmax runs on the device at every position, and a single
+  transfer brings back only token IDs (predictions and proposals). Full logits never reach the CPU.
+- **Host tensors.** All host-built tensors are created before the step's first forward is launched.
+
+### Counters
+
+Found in `trial_info[i].engine_counters`. The trial JSON schema is unchanged.
+
+| Counter | Meaning |
+| --- | --- |
+| `spec_proposed`, `spec_accepted`, `spec_rejected`, `spec_discarded_suffix` | Draft tokens proposed, accepted, not accepted (`proposed − accepted`), and proposals after the first mismatch (never usable). |
+| `spec_acceptance_fraction` | `accepted / proposed`. |
+| `spec_accepted_per_verify`, `spec_committed_per_verify` | Accepted draft tokens, and all committed tokens (including ordinary rows), per verification forward. **Not** the acceptance rate. |
+| `spec_committed_per_spec_row` | Tokens committed per speculating request per step (`a + 1`). |
+| `spec_verify_forwards`, `spec_ordinary_decode_forwards`, `spec_target_prefill_forwards`, `target_forwards` | Target forwards by kind, and in total. |
+| `spec_draft_prefill_forwards`, `spec_draft_decode_forwards`, `spec_draft_forwards` | Draft catch-up forwards, proposal forwards, and the total. |
+| `spec_proposal_len_hist`, `spec_accepted_len_hist`, `spec_batch_hist`, `spec_batch_mean` | Per speculating row (`k`, `a`) and per step (rows that speculated). |
+| `spec_ordinary_decode_steps`, `spec_fallback_budget`, `spec_fallback_ineligible` | Ordinary decode steps, and their cause. |
+| `spec_draft_prepare_*`, `spec_draft_generate_*`, `spec_verify_*`, `spec_rollback_*` (`_host_ms`; `_gpu_ms` on CUDA) | Phase times. GPU times use CUDA events, add no syncs, and are read after the replay. |
+
+`peak_allocated_mib` follows the usual rule (reset after warmup, read after the replay). It covers
+both models' weights, both caches and every temporary batch buffer.
+
+### Colab (T4), screening only
+
+```bash
+python benchmark/setup_t4.py
+python benchmark/prepare_inputs.py --out public-inputs.json
+# reuse the validated target-only reference: upload the earlier T4 results/reference-cache.json first
+python -m practice.run_practice --trials 1 --variants batched_prefill,speculative_decode --workloads burst,pressure --out results/m6-screen.json
+```
+
+The first run downloads the draft checkpoint and both tokenizers during warmup, outside timing.
+This is one trial and no draft-length sweep; final comparisons use fresh three-trial runs.

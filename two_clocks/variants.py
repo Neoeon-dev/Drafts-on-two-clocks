@@ -6,11 +6,14 @@ from typing import Any, Callable
 
 from .balanced import BalancedDualClockConfig, BalancedDualClockEngine, BalancedDualClockScheduler
 from .cost_model import CostConfig, CostEstimator
+from .draft import get_draft
 from .dual_clock import DualClockConfig, DualClockEngine, DualClockScheduler
 from .adaptive import AdaptiveChunkEngine, AdaptiveChunkScheduler, DecodeAwareChunkPolicy
 from .engine import BatchedDecodeEngine, BatchedPrefillEngine, Engine
 from .runner import TargetRunner
 from .scheduler import FifoBatchedPrefillScheduler, FifoChunkedScheduler
+from .spec_runner import SpecRunner
+from .speculative import SpecConfig, SpeculativeEngine
 
 PREFILL_CHUNK = 128
 
@@ -114,10 +117,35 @@ build_dual_clock_balanced = balanced_dual_clock_builder()
 VARIANTS["dual_clock_balanced"] = build_dual_clock_balanced
 
 
+def speculative_builder(config: SpecConfig | None = None) -> Callable[[Any], Engine]:
+    """M6 engine: M2 scheduling (2 x 128-token prefill chunks, <= 256 tokens) with exact greedy
+    speculative decoding. The pinned draft is loaded once per process (see draft.py); a
+    describe-only context never loads it."""
+    def build(context: Any) -> Engine:
+        runner = SpecRunner(context.target, context.device)
+        draft = None if getattr(context, "describe_only", False) else get_draft(context)
+        scheduler = FifoBatchedPrefillScheduler(PREFILL_CHUNK, max_prefill_requests=2,
+                                                max_prefill_tokens=2 * PREFILL_CHUNK)
+        return SpeculativeEngine(runner, scheduler, max_active=int(context.max_active),
+                                 draft=draft, config=config or SpecConfig())
+    build.uses_draft = True
+    return build
+
+
+build_speculative_decode = speculative_builder()
+VARIANTS["speculative_decode"] = build_speculative_decode
+
+
+def uses_draft(name: str) -> bool:
+    """Whether building this variant loads the draft model."""
+    return bool(getattr(VARIANTS[name], "uses_draft", False))
+
+
 def describe_variant(name: str, max_active: int = 8) -> dict:
-    """A variant's configuration without a model or GPU: builds it on a null CPU context."""
+    """A variant's configuration without a model or GPU: builds it on a null CPU context
+    (and never loads a draft model)."""
     validate_variants([name])
-    null = SimpleNamespace(target=None, device="cpu", eos_id=0, max_active=max_active)
+    null = SimpleNamespace(target=None, device="cpu", eos_id=0, max_active=max_active, describe_only=True)
     return VARIANTS[name](null).describe()
 
 

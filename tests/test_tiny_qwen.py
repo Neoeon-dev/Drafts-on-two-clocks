@@ -390,5 +390,88 @@ class TestTinyQwenBalancedDualClock(TestTinyQwenDualClock):
                 self.assertGreater(c["balanced_fallback_over_budget"], 0)
 
 
+@unittest.skipIf(Qwen2ForCausalLM is None, "transformers not installed")
+class TestTinyQwenSpeculative(unittest.TestCase):
+    """M6 on real Qwen2 modules: target-only reference outputs and K/V contents after rejection."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.target = tiny_model("sdpa")
+        torch.manual_seed(1)
+        cfg = Qwen2Config(vocab_size=256, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+                          num_attention_heads=2, num_key_value_heads=1, max_position_embeddings=2048,
+                          attn_implementation="sdpa")
+        cls.unrelated = Qwen2ForCausalLM(cfg).eval()             # mismatching draft
+        cls.noisy = tiny_model("sdpa")                           # target + noise: partial acceptance
+        with torch.no_grad():
+            g = torch.Generator().manual_seed(2)
+            for p in cls.noisy.parameters():
+                p.add_(torch.randn(p.shape, generator=g) * 0.02)
+
+    def engine(self, draft, **cfg):
+        from two_clocks.draft import DraftHandle
+        from two_clocks.scheduler import FifoBatchedPrefillScheduler
+        from two_clocks.spec_runner import SpecRunner
+        from two_clocks.speculative import SpecConfig, SpeculativeEngine
+        return SpeculativeEngine(SpecRunner(self.target, "cpu"),
+                                 FifoBatchedPrefillScheduler(128, 2, 256), max_active=8,
+                                 draft=DraftHandle(draft, {"model": "tiny"}), config=SpecConfig(**cfg))
+
+    def test_exact_vs_reference_with_matching_and_mismatching_drafts(self):
+        rng = random.Random(12)
+        reqs = [{"request_id": f"s{i}", "arrival_ms": 0, "output_tokens": rng.randint(1, 20),
+                 "prompt_ids": [rng.randrange(256) for _ in range(n)]}
+                for i, n in enumerate([300, 9, 1, 129, 640, 37, 256, 5, 700, 64, 2])]
+        ref = {r["request_id"]: reference_generate(self.target, r["prompt_ids"], r["output_tokens"], "cpu")
+               for r in reqs}
+        for name, draft, cfg in (("same", self.target, {}), ("noisy", self.noisy, {}),
+                                 ("unrelated", self.unrelated, {}),
+                                 ("unrelated-k5", self.unrelated, {"max_draft_len": 5}),
+                                 ("noisy-catchup", self.noisy, {"max_inline_catchup": 1, "catchup_chunk": 64})):
+            engine = self.engine(draft, **cfg)
+            got = run_engine(engine, {0: reqs[:3], 2: reqs[3:6], 6: reqs[6:]})
+            self.assertEqual(got, ref, name)
+            c = engine.final_counters()
+            self.assertGreater(c["spec_proposed"], 0, name)
+            if name == "same":
+                self.assertEqual(c["spec_acceptance_fraction"], 1.0)
+            else:
+                self.assertGreater(c["spec_rejected"], 0, name)
+            if name == "noisy":
+                self.assertGreater(c["spec_accepted"], 0)
+
+    def test_caches_after_rejection_match_fresh_prefill(self):
+        rng = random.Random(13)
+        reqs = [{"request_id": f"c{i}", "arrival_ms": 0, "output_tokens": 16,
+                 "prompt_ids": [rng.randrange(256) for _ in range(n)]} for i, n in enumerate([200, 7, 70])]
+        for draft in (self.noisy, self.unrelated):
+            engine = self.engine(draft)
+            t_runner, d_runner = TargetRunner(self.target, "cpu"), TargetRunner(draft, "cpu")
+            checked = 0
+            sched = {0: reqs}
+            for i in range(200):
+                engine.step(sched.get(i, []), lambda rid, t: None)
+                for r in engine.active:
+                    if r.phase.name != "DECODE":
+                        continue
+                    ctx = r.prompt_ids + r.emitted
+                    self.assertEqual(r.cache.get_seq_length(), len(ctx) - 1)
+                    for (k, v), (rk, rv) in zip(cache_layers(r.cache), cache_layers(prefix_cache(t_runner, ctx[:-1]))):
+                        torch.testing.assert_close(k, rk, atol=1e-4, rtol=1e-4)
+                        torch.testing.assert_close(v, rv, atol=1e-4, rtol=1e-4)
+                    st = engine._drafts.get(r.seq)
+                    if st is not None and st.length:
+                        self.assertEqual(st.cache.get_seq_length(), st.length)
+                        for (k, v), (rk, rv) in zip(cache_layers(st.cache),
+                                                    cache_layers(prefix_cache(d_runner, ctx[:st.length]))):
+                            torch.testing.assert_close(k, rk, atol=1e-4, rtol=1e-4)
+                            torch.testing.assert_close(v, rv, atol=1e-4, rtol=1e-4)
+                        checked += 1
+                if engine.idle:
+                    break
+            self.assertGreater(checked, 0)
+            self.assertGreater(engine.final_counters()["spec_rejected"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
