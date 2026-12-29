@@ -9,7 +9,8 @@
 | `two_clocks/runner.py` | One-request forward (`forward`), batched decode (`decode_batch` + `scatter`), batched prefill (`prefill_batch` + `scatter_prefill`), exact greedy argmax. |
 | `two_clocks/scheduler.py` | `FifoChunkedScheduler` (reference: one 128-token prefill chunk per step) and `FifoBatchedPrefillScheduler` (M2: up to two). |
 | `two_clocks/engine.py` | `Engine` (baseline), `BatchedDecodeEngine` (M1: one decode forward per step), `BatchedPrefillEngine` (M2: plus batched prefill). |
-| `two_clocks/variants.py` | Variant registry: `baseline`, `batched_decode`, `batched_prefill`, `chunk64`, `chunk256`; `optimized`/`ablation` still alias the baseline. |
+| `two_clocks/adaptive.py` | M4: `ChunkPolicy`/`DecodeAwareChunkPolicy`, `AdaptiveChunkScheduler`, `AdaptiveChunkEngine` (counters only). |
+| `two_clocks/variants.py` | Variant registry: `baseline`, `batched_decode`, `batched_prefill`, `chunk64`, `chunk256`, `adaptive_chunk`; `optimized`/`ablation` still alias the baseline. |
 | `practice/replay.py` | Timed replay of one trace (arrival release, pressure trigger, callback checks, 90 s deadline). |
 | `practice/metrics.py` | TTFT, inter-token latency, pressure worst gap, makespan, throughput, nearest-rank p95. |
 | `practice/reference.py` | Independent target-only reference (does not import the engine) + reusable on-disk store. |
@@ -223,3 +224,79 @@ rounding differences caused by the chunk grid, not from an engine bug.
   - Entries that finished get `"status": "complete"`.
 - **`--resume`.** It keeps completed entries from an existing `--out` with the same environment and
   trial count, and runs only the missing or failed ones.
+
+## M4 · adaptive chunked prefill
+
+Variant `adaptive_chunk`. Each scheduling iteration, after admission,
+`DecodeAwareChunkPolicy.select(active)` looks at the live request states:
+
+| Active requests at scheduling time | Chunk | Max prefill requests | Useful-token budget |
+| --- | ---: | ---: | ---: |
+| no request decoding | 256 | 2 | 512 |
+| at least one request decoding | 128 | 2 | 256 |
+
+`AdaptiveChunkScheduler` subclasses the M2 `FifoBatchedPrefillScheduler`. It sets the selected
+shape on itself and then runs the inherited planning unchanged: decodes in admission order, then up
+to two prefilling requests in admission order, each starting at its own `prefill_pos`.
+
+`AdaptiveChunkEngine` subclasses `BatchedPrefillEngine` and adds only host-side counters. Decode,
+single and batched prefill, cache packing and scatter are the same methods, and
+`TargetRunner` is unchanged.
+
+To add a new policy, subclass `ChunkPolicy` (`select`, `initial_shape`, `describe`) and register
+it with `variants.adaptive_chunk_builder(policy_factory)`. 64 is an allowed chunk size; the
+default policy never selects it.
+
+**Cache correctness across transitions.**
+- Every chunk starts at `prefill_pos == kv_len` (the request's own cache length) and ends at
+  `min(start + chunk, prompt_len, start + budget)`.
+- `kv_len` and `prefill_pos` advance by exactly the tokens processed, so changing the chunk size
+  between iterations never skips or repeats a token.
+- Masks and position IDs come from `kv_len` in the shared M2 runner code.
+- Because 256 and 128 are both multiples of 128 and the budget is twice the chunk, every chunk
+  boundary except the prompt end falls on the reference's 128-token grid. A 256-token chunk covers
+  exactly two reference chunks, like `chunk256`.
+
+**Counters** (in `trial_info[i].engine_counters`; numeric ones also appear as `engine_*`):
+
+| Counter | Meaning |
+| --- | --- |
+| `adaptive_prefill_iterations` | Steps that did prefill work. Decode-only steps are not counted. |
+| `adaptive_prefill_iters_with_decode` / `_without_decode` | Split by whether any request was decoding at scheduling time. |
+| `adaptive_selected_chunk_hist` | `{chunk: iterations}` for the chunk size the policy chose. |
+| `adaptive_selected_chunk_avg` | Average chosen chunk size. |
+| `adaptive_processed_chunk_hist` | `{tokens: chunks}` for each chunk actually processed (final chunks are shorter). |
+| `adaptive_chunk_transitions` | Prefill iterations whose chosen chunk differs from the previous prefill iteration's. |
+
+The policy configuration is recorded in `config.adaptive_policy` by `describe()`. For this variant,
+`prefill_chunk` and `max_prefill_tokens` are `null`, because they change per step.
+
+### Resume compatibility (all variants)
+
+`--resume` reuses a stored entry only when all of these match:
+
+- **Environment and trial count.**
+- **`fingerprints.engine_impl`:** a hash of `submission.py` and `two_clocks/*.py` (CRLF-normalised).
+- **`fingerprints.driver_impl`:** a hash of `practice/replay.py` and `practice/metrics.py`.
+- **`fingerprints.warmup`:** the warmup requests.
+- **`reference.meta`:** the independent-reference metadata.
+- **`fingerprints.inputs.<workload>`:** the input content, checked per workload.
+- **The entry itself:** `status == "complete"`, the full trial count, and an unchanged `config_fingerprint`.
+
+Anything that doesn't match is rerun, and the reason is printed. Files from before M4 have no
+fingerprints, so they are never reused. Compatible entries, including those for variants not
+requested this time, are written to the output before any new work starts. The reference cache
+(`--reference-cache`) stays separate and keeps its own metadata check.
+
+### Colab commands (T4, after `python benchmark/setup_t4.py` and `python benchmark/prepare_inputs.py --out public-inputs.json`)
+
+```bash
+# M4 alone, one trial, both public workloads
+python -m practice.run_practice --trials 1 --variants adaptive_chunk --out results/m4-adaptive.json
+# comparison against M2 on a fresh runtime
+python -m practice.run_practice --trials 1 --variants batched_prefill,adaptive_chunk --out results/m4-comparison.json
+```
+
+`results/reference-cache.json` is gitignored. To skip recomputing the reference on a fresh
+runtime, copy in the file from an earlier T4 run first. It is reused because its metadata
+(including the `reference.py` hash) is unchanged.

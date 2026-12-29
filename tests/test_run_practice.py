@@ -143,5 +143,108 @@ class TestIncrementalSave(RunnerTest):
         self.assertEqual(len(again["chunk256"]["trials"]), 2)
 
 
+class TestResumeCompatibility(RunnerTest):
+    """--resume reuses an entry only when everything it depends on matches."""
+
+    def first_run(self):
+        code, _ = self.run_main("--variants", "batched_prefill,adaptive_chunk", "--workloads", "burst,pressure")
+        self.assertEqual(code, 0)
+        return json.loads(self.out.read_text())
+
+    def resumed_trials(self, *extra):
+        calls = {"n": 0}
+        real = rp.timed_trial
+
+        def counting(*a):
+            calls["n"] += 1
+            return real(*a)
+        with mock.patch.object(rp, "timed_trial", counting):
+            code, err = self.run_main("--variants", "batched_prefill,adaptive_chunk",
+                                      "--workloads", "burst,pressure", "--resume", *extra)
+        self.assertEqual(code, 0)
+        return calls["n"], err
+
+    def edit_out(self, fn):
+        data = json.loads(self.out.read_text())
+        fn(data)
+        self.out.write_text(json.dumps(data))
+
+    def test_fingerprints_and_configs_recorded(self):
+        data = self.first_run()
+        self.assertEqual(set(data["fingerprints"]), {"engine_impl", "driver_impl", "warmup", "inputs"})
+        self.assertEqual(set(data["fingerprints"]["inputs"]), {"burst", "pressure"})
+        entry = data["workloads"]["burst"]["adaptive_chunk"]
+        self.assertEqual(entry["config"]["adaptive_policy"]["idle_chunk"], 256)
+        self.assertEqual(len(entry["config_fingerprint"]), 64)
+        counters = entry["trial_info"][0]["engine_counters"]
+        for key in ("adaptive_selected_chunk_hist", "adaptive_processed_chunk_hist",
+                    "adaptive_selected_chunk_avg", "adaptive_chunk_transitions",
+                    "adaptive_prefill_iters_with_decode", "adaptive_prefill_iters_without_decode"):
+            self.assertIn(key, counters)
+        self.assertIn("engine_adaptive_selected_chunk_avg", entry["summary_median"])
+
+    def test_compatible_resume_runs_nothing(self):
+        self.first_run()
+        n, _ = self.resumed_trials()
+        self.assertEqual(n, 0)
+
+    def test_input_change_reruns_that_workload_only(self):
+        self.first_run()
+        data = json.loads(self.inputs.read_text())
+        data["pressure"][0]["prompt_ids"][0] += 1
+        self.inputs.write_text(json.dumps(data))
+        n, err = self.resumed_trials()
+        self.assertEqual(n, 2 * 2)                    # 2 variants x 2 trials, pressure only
+        self.assertIn("pressure: input content changed", err)
+
+    def test_run_level_mismatches_start_fresh(self):
+        cases = {
+            "engine implementation": lambda d: d["fingerprints"].__setitem__("engine_impl", "x"),
+            "driver implementation": lambda d: d["fingerprints"].__setitem__("driver_impl", "x"),
+            "warmup configuration": lambda d: d["fingerprints"].__setitem__("warmup", "x"),
+            "reference metadata": lambda d: d["reference"]["meta"].__setitem__("chunk", 64),
+            "environment": lambda d: d["environment"].__setitem__("gpu", "other"),
+        }
+        for why, edit in cases.items():
+            self.first_run()
+            self.edit_out(edit)
+            n, err = self.resumed_trials()
+            self.assertEqual(n, 8, why)               # everything reran
+            self.assertIn(why, err)
+
+    def test_old_file_without_fingerprints_not_reused(self):
+        self.first_run()
+        self.edit_out(lambda d: d.pop("fingerprints"))
+        n, _ = self.resumed_trials()
+        self.assertEqual(n, 8)
+
+    def test_entry_level_mismatches_rerun_only_that_entry(self):
+        for edit, why in (
+            (lambda e: e.__setitem__("config_fingerprint", "x"), "configuration changed"),
+            (lambda e: e.__setitem__("status", "failed"), "status 'failed'"),
+            (lambda e: e["trials"].pop(), "incomplete trials"),
+            (lambda e: e.pop("status"), "status None"),
+        ):
+            self.first_run()
+            self.edit_out(lambda d: edit(d["workloads"]["burst"]["adaptive_chunk"]))
+            n, err = self.resumed_trials()
+            self.assertEqual(n, 2, why)
+            self.assertIn(why, err)
+
+    def test_kept_entries_saved_before_new_work(self):
+        self.first_run()
+        before = json.loads(self.out.read_text())["workloads"]["pressure"]["batched_prefill"]
+
+        def boom(*a):
+            raise RuntimeError("fails immediately")
+        with mock.patch.object(rp, "timed_trial", boom):
+            self.run_main("--variants", "batched_prefill,chunk64", "--workloads", "burst,pressure", "--resume")
+        data = json.loads(self.out.read_text())
+        self.assertEqual(data["workloads"]["pressure"]["batched_prefill"], before)
+        self.assertEqual(data["workloads"]["burst"]["chunk64"]["status"], "failed")
+        # A compatible entry for a variant not requested this time is preserved too.
+        self.assertEqual(data["workloads"]["burst"]["adaptive_chunk"]["status"], "complete")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import os
 import sys
@@ -155,7 +156,28 @@ def main(argv=None) -> int:
                       "max_active": context.max_active, "device": args.device,
                       "inputs": args.inputs.name},
            "workloads": {}}
-    previous = load_previous(args.out, env, args.trials) if args.resume else {}
+    from two_clocks.variants import VARIANTS
+
+    # What a completed measurement depends on; --resume reuses an entry only if all match.
+    ref_meta = None if args.no_reference else reference_meta(env)
+    known_wl = [w for w in ("burst", "pressure") if w in inputs]
+    fingerprints = {
+        "engine_impl": source_fingerprint([ROOT / "submission.py", *sorted((ROOT / "two_clocks").glob("*.py"))]),
+        "driver_impl": source_fingerprint([ROOT / "practice" / "replay.py", ROOT / "practice" / "metrics.py"]),
+        "warmup": json_fingerprint(WARMUP),
+        "inputs": {w: json_fingerprint(inputs[w]) for w in known_wl},
+    }
+    variant_configs = {name: make_engine(context, name).describe() for name in VARIANTS}
+    config_fps = {name: json_fingerprint(cfg) for name, cfg in variant_configs.items()}
+    out["fingerprints"] = fingerprints
+    previous = {}
+    if args.resume:
+        previous = load_previous(args.out, {"environment": env, "trials": args.trials,
+                                            "fingerprints": fingerprints, "reference_meta": ref_meta,
+                                            "config_fps": config_fps})
+    # Compatible completed entries go into the output before the first save, so
+    # an early failure in this run cannot drop them from disk.
+    out["workloads"] = {wl: dict(entries) for wl, entries in previous.items()}
 
     def save() -> None:
         """Atomic write; called only between timed replays."""
@@ -176,7 +198,7 @@ def main(argv=None) -> int:
     for wl in workloads:
         fixture = inputs[wl]
         pressure = wl == "pressure"
-        out["workloads"][wl] = {}
+        out["workloads"].setdefault(wl, {})
         reference, ref_kind = None, None
         if store is not None:
             hits, misses = store.hits, store.misses
@@ -195,8 +217,9 @@ def main(argv=None) -> int:
                 save()
                 continue
             make = lambda v=variant: make_engine(context, v)  # noqa: E731
-            entry = {"config": None, "status": "running", "trials": [], "trial_metrics": [],
-                     "trial_info": [], "summary_median": None, "exactness_reference": ref_kind}
+            entry = {"config": None, "config_fingerprint": config_fps[variant], "status": "running",
+                     "trials": [], "trial_metrics": [], "trial_info": [], "summary_median": None,
+                     "exactness_reference": ref_kind}
             out["workloads"][wl][variant] = entry
             try:
                 warm = make()
@@ -244,25 +267,68 @@ def main(argv=None) -> int:
     return 0
 
 
-def load_previous(path: Path, env: dict, trials: int) -> dict:
-    """Completed entries from an earlier run of the same environment and trial count."""
+def json_fingerprint(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def source_fingerprint(paths: list[Path]) -> str:
+    """Hash of source files (path + content, CRLF normalised so checkouts agree)."""
+    h = hashlib.sha256()
+    for path in paths:
+        h.update(path.relative_to(ROOT).as_posix().encode() + b"\0")
+        h.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return h.hexdigest()
+
+
+def load_previous(path: Path, expected: dict) -> dict:
+    """Completed, compatible entries from an earlier run, as {workload: {variant: entry}}.
+
+    Run-level checks: environment, trial count, engine and driver source
+    fingerprints, warmup, and independent-reference metadata. Per workload:
+    input-content fingerprint. Per entry: status complete, the full trial
+    count, and the variant configuration fingerprint. Anything else is rerun.
+    """
+    def reject(why: str) -> dict:
+        print(f"--resume: not reusing {path}: {why}; starting fresh", file=sys.stderr)
+        return {}
     if not path.is_file():
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
-        print(f"--resume: {path} is not valid JSON; starting fresh", file=sys.stderr)
-        return {}
-    if data.get("environment") != env or data.get("config", {}).get("trials") != trials:
-        print(f"--resume: {path} has a different environment or trial count; starting fresh",
-              file=sys.stderr)
-        return {}
+        return reject("not valid JSON")
+    fp_old, fp_new = data.get("fingerprints") or {}, expected["fingerprints"]
+    checks = [
+        ("environment", data.get("environment") == expected["environment"]),
+        ("trial count", data.get("config", {}).get("trials") == expected["trials"]),
+        ("engine implementation", fp_old.get("engine_impl") == fp_new["engine_impl"]),
+        ("driver implementation", fp_old.get("driver_impl") == fp_new["driver_impl"]),
+        ("warmup configuration", fp_old.get("warmup") == fp_new["warmup"]),
+        ("reference metadata",
+         (data.get("reference") or {}).get("meta") == expected["reference_meta"]),
+    ]
+    bad = [name for name, ok in checks if not ok]
+    if bad:
+        return reject("different " + ", ".join(bad))
     kept = {}
     for wl, variants in data.get("workloads", {}).items():
+        if fp_old.get("inputs", {}).get(wl) != fp_new["inputs"].get(wl):
+            print(f"--resume: {wl}: input content changed; rerunning its variants", file=sys.stderr)
+            continue
         for name, entry in variants.items():
-            if entry.get("status", "complete") == "complete" and len(entry.get("trials", [])) == trials:
+            why = None
+            if entry.get("status") != "complete":
+                why = f"status {entry.get('status')!r}"
+            elif len(entry.get("trials", [])) != expected["trials"]:
+                why = "incomplete trials"
+            elif entry.get("config_fingerprint") != expected["config_fps"].get(name):
+                why = "variant configuration changed or unknown"
+            if why:
+                print(f"--resume: {wl}/{name}: {why}; will rerun if requested", file=sys.stderr)
+            else:
                 kept.setdefault(wl, {})[name] = entry
     return kept
+
 
 if __name__ == "__main__":
     sys.exit(main())

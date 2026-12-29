@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from .adaptive import AdaptiveChunkEngine, AdaptiveChunkScheduler, DecodeAwareChunkPolicy
 from .engine import BatchedDecodeEngine, BatchedPrefillEngine, Engine
 from .runner import TargetRunner
 from .scheduler import FifoBatchedPrefillScheduler, FifoChunkedScheduler
@@ -48,6 +49,20 @@ build_chunk64 = batched_prefill_builder(64, 2, 128)
 build_chunk256 = batched_prefill_builder(256, 2, 512)
 
 
+def adaptive_chunk_builder(policy_factory: Callable[[], DecodeAwareChunkPolicy]) -> Callable[[Any], Engine]:
+    """M4 engine: M2 batched prefill/decode with a per-iteration chunk policy."""
+    def build(context: Any) -> Engine:
+        runner = TargetRunner(context.target, context.device)
+        return AdaptiveChunkEngine(runner, AdaptiveChunkScheduler(policy_factory()),
+                                   max_active=int(context.max_active))
+    return build
+
+
+# M4 default: 256 with no decoding request, 128 otherwise; 2 requests, budget 2 x chunk.
+build_adaptive_chunk = adaptive_chunk_builder(
+    lambda: DecodeAwareChunkPolicy(idle_chunk=256, busy_chunk=128, max_requests=2, budget_factor=2))
+
+
 # "optimized" and "ablation" still run the reference baseline. Point
 # "optimized" at batched_decode only after T4 runs show it is exact against the
 # independent reference (see RUNNING.md, numerical notes).
@@ -57,6 +72,7 @@ VARIANTS: dict[str, Callable[[Any], Engine]] = {
     "batched_prefill": build_batched_prefill,
     "chunk64": build_chunk64,
     "chunk256": build_chunk256,
+    "adaptive_chunk": build_adaptive_chunk,
     "optimized": build_baseline,
     "ablation": build_baseline,
 }

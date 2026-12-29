@@ -229,5 +229,57 @@ class TestTinyQwenBatchedPrefill(unittest.TestCase):
         return tiny_model("sdpa")
 
 
+@unittest.skipIf(Qwen2ForCausalLM is None, "transformers not installed")
+class TestTinyQwenAdaptiveChunk(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.model = tiny_model("sdpa")
+        cls.ctx = SimpleNamespace(target=cls.model, device="cpu", eos_id=0, max_active=8)
+
+    def test_exact_vs_unchanged_128_reference(self):
+        rng = random.Random(6)
+        reqs = [{"request_id": f"a{i}", "arrival_ms": 0, "output_tokens": rng.randint(1, 10),
+                 "prompt_ids": [rng.randrange(256) for _ in range(n)]}
+                for i, n in enumerate([768, 300, 1, 129, 640, 255, 512, 37, 700, 9])]   # 10 > max_active
+        ref = {r["request_id"]: reference_generate(self.model, r["prompt_ids"], r["output_tokens"], "cpu")
+               for r in reqs}                                     # default chunk = 128
+        engine = make_engine(self.ctx, "adaptive_chunk")
+        self.assertEqual(run_engine(engine, {0: reqs[:2], 3: reqs[2:5], 8: reqs[5:]}), ref)
+        c = engine.final_counters()
+        self.assertEqual(set(c["adaptive_selected_chunk_hist"]), {"128", "256"})
+        self.assertGreater(c["adaptive_chunk_transitions"], 0)
+
+    def test_cache_after_transitions_matches_128_chunked(self):
+        """Prompts whose prefill switches 256 -> 128 -> 256: caches equal a plain 128-chunk prefill."""
+        rng = random.Random(7)
+        runner = TargetRunner(self.model, "cpu")
+        long_a = [rng.randrange(256) for _ in range(700)]
+        long_b = [rng.randrange(256) for _ in range(650)]
+        short = [rng.randrange(256) for _ in range(20)]
+        reqs = [{"request_id": "A", "arrival_ms": 0, "prompt_ids": long_a, "output_tokens": 2},
+                {"request_id": "S", "arrival_ms": 0, "prompt_ids": short, "output_tokens": 3},
+                {"request_id": "B", "arrival_ms": 0, "prompt_ids": long_b, "output_tokens": 2}]
+        engine = make_engine(self.ctx, "adaptive_chunk")
+        captured, chunks_seen = {}, []
+        schedule = {0: reqs[:2], 4: reqs[2:]}
+        for i in range(500):
+            engine.step(schedule.get(i, []), lambda rid, t: None)
+            if engine.scheduler.last_decision is not None:
+                chunks_seen.append(engine.scheduler.last_decision.shape.chunk)
+            for r in engine.active:
+                if r.phase.name == "DECODE" and r.request_id not in captured and len(r.emitted) == 1:
+                    captured[r.request_id] = [(k.clone(), v.clone()) for k, v in cache_layers(r.cache)]
+            if engine.idle and i > 4:
+                break
+        self.assertIn(256, chunks_seen)
+        self.assertIn(128, chunks_seen)
+        for rid, prompt in (("A", long_a), ("B", long_b)):
+            ref_cache = prefix_cache(runner, prompt)
+            for (k, v), (rk, rv) in zip(captured[rid], cache_layers(ref_cache)):
+                self.assertEqual(k.shape, rk.shape, rid)
+                torch.testing.assert_close(k, rk, atol=1e-4, rtol=1e-4, msg=rid)
+                torch.testing.assert_close(v, rv, atol=1e-4, rtol=1e-4, msg=rid)
+
+
 if __name__ == "__main__":
     unittest.main()
